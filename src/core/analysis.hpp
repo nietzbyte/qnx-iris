@@ -13,13 +13,15 @@ using Number = std::int64_t;
 using Maybe = std::optional<Number>;
 
 // index is the callback ordinal in decoder profile v1, before timestamp sorting.
+// pid/tid identify the owning thread when the event carries one. COMM events
+// carry a peer pid and a scoped native key instead; peer is never an owner.
 struct Event {
     Number index = 0;
     Maybe ns;
     unsigned cpu = 0;
     std::string type, state;
-    Maybe pid, tid, native_key;
-    std::string correlation;
+    Maybe pid, tid, native_key, peer;
+    std::string correlation, native_scope;
     unsigned header = 0, low_cycles = 0;
 };
 using Events = std::vector<Event>;
@@ -39,7 +41,9 @@ struct Timeline {
     std::vector<Identity> instances; // indexed in input order
     std::vector<Derived> findings;
 };
-Timeline reconstruct(const Events &events);
+// reconstruct may fill owner pid/tid on COMM/USER IPC events from the thread
+// running on the event CPU, so it takes the event list by reference.
+Timeline reconstruct(Events &events);
 
 class Store {
   public:

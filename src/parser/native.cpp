@@ -23,6 +23,7 @@ const Kind profile[] = {{_NTO_TRACE_CONTROL, _NTO_TRACE_CONTROLBUFFER, "BUFFER"}
                         {_NTO_TRACE_PROCESS, _NTO_TRACE_PROCCREATE_NAME, "PROCESS_CREATE"},
                         {_NTO_TRACE_PROCESS, _NTO_TRACE_PROCDESTROY, "PROCESS_EXIT"},
                         {_NTO_TRACE_PROCESS, _NTO_TRACE_PROCDESTROY_NAME, "PROCESS_EXIT"},
+                        {_NTO_TRACE_PROCESS, _NTO_TRACE_PROCTHREAD_NAME, "THREAD_NAME"},
                         {_NTO_TRACE_THREAD, _NTO_TRACE_THCREATE, "THREAD_CREATE"},
                         {_NTO_TRACE_THREAD, _NTO_TRACE_THDESTROY, "THREAD_EXIT"},
                         {_NTO_TRACE_THREAD, _NTO_TRACE_THDEAD, "THREAD_STATE", "DEAD"},
@@ -47,6 +48,10 @@ const Kind profile[] = {{_NTO_TRACE_CONTROL, _NTO_TRACE_CONTROLBUFFER, "BUFFER"}
                         {_NTO_TRACE_COMM, _NTO_TRACE_COMM_ERROR, "IPC_ERROR"},
                         {_NTO_TRACE_COMM, _NTO_TRACE_COMM_SPULSE, "IPC_PULSE", "SEND"},
                         {_NTO_TRACE_COMM, _NTO_TRACE_COMM_RPULSE, "IPC_PULSE", "RECEIVE"},
+                        {_NTO_TRACE_COMM, _NTO_TRACE_COMM_SPULSE_EXE, "IPC_PULSE", "SEND"},
+                        {_NTO_TRACE_COMM, _NTO_TRACE_COMM_SPULSE_DIS, "IPC_PULSE", "SEND"},
+                        {_NTO_TRACE_COMM, _NTO_TRACE_COMM_SPULSE_DEA, "IPC_PULSE", "SEND"},
+                        {_NTO_TRACE_COMM, _NTO_TRACE_COMM_SPULSE_UN, "IPC_PULSE", "SEND"},
                         {_NTO_TRACE_USER, 700, "IPC_SEND"},
                         {_NTO_TRACE_USER, 701, "IPC_RECEIVE"},
                         {_NTO_TRACE_USER, 702, "IPC_REPLY"}};
@@ -54,6 +59,29 @@ struct Cpu {
     Maybe sequence;
     std::optional<uint64_t> anchor;
 };
+
+// SAT 8.0 COMM events carry a scoped native key in word 0 and the peer pid in
+// word 1. The key scope depends on the opcode: rcvid for messages, tid for
+// reply/error, scoid for pulses. None of them identify the event owner.
+const char *comm_scope(unsigned code) {
+    switch (code) {
+    case _NTO_TRACE_COMM_SMSG:
+    case _NTO_TRACE_COMM_RMSG:
+        return "rcvid";
+    case _NTO_TRACE_COMM_REPLY:
+    case _NTO_TRACE_COMM_ERROR:
+        return "tid";
+    case _NTO_TRACE_COMM_SPULSE:
+    case _NTO_TRACE_COMM_RPULSE:
+    case _NTO_TRACE_COMM_SPULSE_EXE:
+    case _NTO_TRACE_COMM_SPULSE_DIS:
+    case _NTO_TRACE_COMM_SPULSE_DEA:
+    case _NTO_TRACE_COMM_SPULSE_UN:
+        return "scoid";
+    default:
+        return "";
+    }
+}
 struct Parser {
     Events events;
     uint64_t hz = 0;
@@ -113,9 +141,15 @@ int observe(traceparser_state *handle, void *data, unsigned header, unsigned low
         else if (e.type == "TRACE_GAP") {
             e.native_key = words[0];
             cpu.anchor.reset();
-        } else if (kind.cls == _NTO_TRACE_PROCESS)
-            e.pid = words[1];
-        else if (kind.cls == _NTO_TRACE_THREAD) {
+        } else if (kind.cls == _NTO_TRACE_PROCESS) {
+            // PROCCREATE/PROCDESTROY carry ppid,pid; PROCTHREAD_NAME carries
+            // pid,tid,name. The trailing name words are not decoded.
+            if (kind.code == _NTO_TRACE_PROCTHREAD_NAME) {
+                e.pid = words[0];
+                e.tid = words[1];
+            } else
+                e.pid = words[1];
+        } else if (kind.cls == _NTO_TRACE_THREAD) {
             e.pid = words[0];
             e.tid = words[1];
         } else if (kind.cls == _NTO_TRACE_USER) {
@@ -124,10 +158,11 @@ int observe(traceparser_state *handle, void *data, unsigned header, unsigned low
             else
                 e.type = "USER_MARKER";
         } else {
-            // COMM words identify peers. Their scope varies by opcode. Retain
-            // the native key and peer PID without inventing a sender thread.
+            // COMM word 1 is the peer pid, not the event owner. The owner is
+            // inferred later from the thread running on this CPU.
             e.native_key = words[0];
-            e.pid = words[1];
+            e.native_scope = comm_scope(kind.code);
+            if (!e.native_scope.empty()) e.peer = words[1];
         }
         if (cpu.anchor) {
             // Choose the closest epoch to the buffer's time marker. Combined

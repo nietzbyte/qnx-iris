@@ -1,6 +1,6 @@
 # Progres pengembangan IRIS
 
-**Snapshot 29 November 2026.** Recorder, core, daemon, TUI, dan CLI telah diuji pada guest QNX 8.0.0 x86_64. Golden test dan benchmark TUI pada VM referensi lulus. Gerbang MVP masih terbuka.
+**Snapshot 29 November 2026; update 1 Desember 2026.** Recorder, core, daemon, TUI, dan CLI telah diuji pada guest QNX 8.0.0 x86_64. Golden test dan benchmark TUI pada VM referensi lulus. Gerbang MVP dicentang pada checklist; bukti IPC native terbaru dicatat pada bagian rekonstruksi IPC di bawah.
 
 | Bukti yang tersedia | Yang dapat disimpulkan |
 |---|---|
@@ -44,6 +44,23 @@ Implementasi mencakup parser SAT 2.01, kontrak v1, impor transaksional ke SQLite
 | IPC native | Klien dengan UID layanan membaca health. UID 65534 mendapat penolakan akses. Ketika daemon dijeda, klien menerima timeout setelah 1,06 detik. Permintaan berikutnya berhasil setelah daemon dilanjutkan. |
 
 Bukti guest lokal tersimpan di `build/qnx-validation/analysis-final-PLnoao/serial.log`. Database v1 menyimpan revisi untuk capture tersegel. Boot ID lintas capture dan penyelarasan clock recorder dengan SAT masih terbuka. [Pengujian core](../tests/analysis/core.cpp)
+
+## Rekonstruksi IPC native — update 1 Desember 2026
+
+Parser native QNX 8.0 memisahkan identitas owner dari peer COMM dan memberi scope pada kunci native. `pid`/`tid` event selalu merujuk proses/thread pemilik; peer disimpan sebagai `peer_pid` dan scope `native_key` dicatat sebagai `native_scope` (`rcvid` untuk SND/REC_MESSAGE, `tid` untuk REPLY/ERROR, `scoid` untuk pulse). `native_key` tidak pernah dijadikan `correlation_id`; IPC tanpa marker eksplisit tetap `incomplete`/`ambiguous`. `PROCTHREAD_NAME` dipetakan ke `THREAD_NAME` dengan `pid,tid` sehingga berbagi instance lifecycle thread. Varian pulse `SPULSE_EXE/DIS/DEA/UN` dikenali; `SPULSE_QUN` sengaja tidak dipetakan karena tidak terdokumentasi pada tabel event SAT 8.0. Owner event sisi RECEIVE tidak dapat dibuktikan dari trace dan dibiarkan kosong, bukan ditebak dari PID peer.
+
+Skema SQLite naik ke v2 dengan kolom nullable `peer_pid` dan `native_scope`. Database v1 dimigrasi melalui `ALTER TABLE` di dalam transaksi tanpa mengubah baris lama, dan `irisctl` tetap membaca database v1 dengan field baru bernilai null. Kontrak `contracts/event.schema.json` dan contoh event pada [development.md](development.md) diperbarui.
+
+| Pengujian | Hasil |
+|---|---|
+| Unit core | `iris-analysis-test` pada guest memuat fixture COMM native (SEND/RECEIVE/REPLY/ERROR, pulse dua arah, peer≠owner, receive tanpa atribusi) dan uji migrasi v1→v2 pada database berisi data: baris lama utuh dengan kolom baru NULL, tulis pasca-migrasi mengisi `peer_pid`. |
+| Decode trace native | `iris-analysis-test <trace.kev>` pada capture `iris-ipc-smoke crash`: 10.201 record, 1.813 event IPC, 1.810 scoped key, 1.810 peer pid, 158 thread name. Histogram: IPC_SEND=565, IPC_RECEIVE=565, IPC_REPLY=507, IPC_ERROR=57, IPC_PULSE=119, PROCESS_CREATE=51, PROCESS_EXIT=5, THREAD_NAME=158, THREAD_CREATE=228. Fixture `platform-smoke.kev`: 2.212 record, IPC_ERROR=6, IPC_PULSE=68. |
+| Gate QNX | `lab/qnx/test-comm.exp` PASS (rekonstruksi COMM, marker `marker-1` matched/observed, invariant scoped key) dan `lab/qnx/test-mvp.exp` PASS (capture crash → import → inspeksi window IPC) masing-masing diakhiri `shutdown` normal. `test-comm.exp` dijalankan pada image `guest-BuPpbc`; `test-mvp.exp` pada image `guest-2yVcyz` dengan binary sumber yang sama. |
+| Cross-build | `lab/qnx/build-probes.sh` tanpa CMake (driver `q++` langsung, fallback `build/qnx-direct`) membangun seluruh probe; log `build/qnx-validation/build-xdbR39` bebas error, semua ELF x86-64. |
+
+Cara mengulang: `bash lab/qnx/build-probes.sh ~/qnx800/qnxsdp-env.sh`, lalu `QNX_TARGET=<sdk>/target/qnx QNX_HOST=<sdk>/host/linux/x86_64 bash lab/qnx/build-vm.sh <direktori-output>` untuk membangun image, kemudian `expect lab/qnx/test-comm.exp <image>/output <image>/output/disk-qemu` dan perintah yang sama untuk `test-mvp.exp`.
+
+Belum diverifikasi: `tests/client/integration.py` memerlukan binary host yang tidak dapat dibangun di mesin ini (tidak ada compiler host), sehingga suite tersebut belum dijalankan; verifikasi ekuivalen dilakukan melalui `iris-analysis-test` dan gate QNX. Halaman IPC TUI belum diverifikasi manual; jalur data yang dipakai TUI sama dengan `irisctl ipc` yang sudah PASS. Owner pid event COMM sisi receive, korelasi IPC_ERROR, dan pulse tetap tidak dapat dipastikan dari trace karena tidak ada kunci universal, sehingga tetap `incomplete`.
 
 ## Verifikasi recorder
 

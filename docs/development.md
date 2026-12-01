@@ -193,13 +193,15 @@ Durasi ring adalah target, bukan jaminan: kapasitas ditentukan event rate dan bu
   "thread_instance_id": "thread-002",
   "type": "IPC_SEND",
   "correlation_id": null,
-  "payload": {"connection_id": 7},
+  "payload": {"connection_id": 7, "native_key": 500, "native_scope": "rcvid", "peer_pid": 200},
   "source": {"artifact_id": "trace-001", "record_index": 42},
   "quality": "observed"
 }
 ```
 
 Timestamp nanosecond dikirim sebagai string desimal untuk menghindari kehilangan presisi pada konsumen JSON. Konversi native tick/cycle dilakukan berdasarkan metadata trace dan clock calibration; jangan menganggap raw tick adalah nanosecond. Gunakan offset relatif viewport sebelum mengonversi ke Number pada UI. PID/TID dapat digunakan ulang sehingga instance lifecycle wajib dipertahankan. Nullable field berarti tidak diketahui, bukan nol.
+
+Untuk event COMM native QNX, `pid`/`tid` selalu merujuk proses/thread pemilik event (bukan peer). Peer disimpan terpisah sebagai `peer_pid` pada payload event, dan `native_key` tidak pernah dipakai sebagai `correlation_id`: word pertama event COMM berlaku sebagai `rcvid` untuk SMSG/RMSG, `tid` untuk REPLY/ERROR, dan `scoid` untuk pulse — cakupan (`native_scope`) berbeda per opcode sehingga tidak bisa dikorelasikan langsung. Event IPC tanpa korelasi eksplisit ditandai `incomplete`/`ambiguous`, bukan dipasangkan hanya karena key atau timestamp yang berdekatan.
 
 Event types: PROCESS_CREATE, PROCESS_EXIT, THREAD_STATE, IPC_SEND, IPC_RECEIVE, IPC_REPLY, IPC_PULSE, TASK_RELEASE, TASK_COMPLETE, DEADLINE_MISS, CRASH, TRACE_GAP, USER_MARKER. Event derived harus merujuk event sumber dan algorithm version.
 

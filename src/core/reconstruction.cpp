@@ -16,10 +16,11 @@ Number nanoseconds(std::uint64_t cycles, std::uint64_t hz) {
 namespace {
 struct Thread {
     Number instance;
+    Number pid = 0, tid = 0;
     const Event *state = nullptr;
 };
 
-void segment(const Events &events, std::vector<size_t> &order, Timeline &result) {
+void segment(Events &events, std::vector<size_t> &order, Timeline &result) {
     std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
         return std::tie(events[a].ns, events[a].index) < std::tie(events[b].ns, events[b].index);
     });
@@ -43,7 +44,23 @@ void segment(const Events &events, std::vector<size_t> &order, Timeline &result)
         t.state = nullptr;
     };
     for (auto pos : order) {
-        const auto &e = events[pos];
+        auto &e = events[pos];
+        // COMM and USER IPC events do not carry their owner pid/tid. SAT
+        // guidance is to infer it from the thread running on the event CPU.
+        // That inference only holds where the running thread is the actor:
+        // send-side messages and pulses, replies, and USER markers emitted by
+        // the thread itself. Receive-side COMM events are emitted while the
+        // kernel unblocks the peer, so the running thread is not provably the
+        // receiver and those events stay unattributed.
+        if (!e.pid && e.type.rfind("IPC_", 0) == 0) {
+            auto run = running.find(e.cpu);
+            bool actor = !e.correlation.empty() || e.type == "IPC_SEND" ||
+                         e.type == "IPC_REPLY" || (e.type == "IPC_PULSE" && e.state == "SEND");
+            if (actor && run != running.end()) {
+                e.pid = run->second->pid;
+                e.tid = run->second->tid;
+            }
+        }
         if (e.type == "IPC_PULSE")
             result.findings.push_back({e.index, {}, "ipc", "pulse"});
         else if (e.type.rfind("IPC_", 0) == 0) {
@@ -72,7 +89,7 @@ void segment(const Events &events, std::vector<size_t> &order, Timeline &result)
             finish(it->second, nullptr);
             threads.erase(it);
         }
-        auto &t = threads.emplace(key, Thread{e.index}).first->second;
+        auto &t = threads.emplace(key, Thread{e.index, pid, *e.tid}).first->second;
         result.instances[pos].thread = t.instance;
         if (e.type == "THREAD_STATE" || e.type == "THREAD_EXIT") {
             if (!t.state && e.type == "THREAD_STATE")
@@ -113,7 +130,7 @@ void segment(const Events &events, std::vector<size_t> &order, Timeline &result)
 }
 } // namespace
 
-Timeline reconstruct(const Events &events) {
+Timeline reconstruct(Events &events) {
     Timeline result;
     result.instances.resize(events.size());
     std::vector<size_t> order;

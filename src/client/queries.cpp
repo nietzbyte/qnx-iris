@@ -71,9 +71,15 @@ struct Queries::Impl {
         sqlite3_busy_timeout(db.db, 50);
         db.exec("PRAGMA trusted_schema=OFF");
         Statement version(db, "PRAGMA user_version");
-        if (!version.row() || version.number(0) != 1) throw std::runtime_error("unsupported analysis database version");
+        if (!version.row() || (version.number(0) != 1 && version.number(0) != 2))
+            throw std::runtime_error("unsupported analysis database version");
+        // v1 databases predate the COMM peer/scope columns; report them as
+        // NULL instead of failing the query.
+        Statement cols(db, "SELECT count(*) FROM pragma_table_info('events') WHERE name='peer_pid'");
+        comm = cols.row() && cols.number(0) != 0;
     }
     Database db;
+    bool comm = false;
 };
 Queries::Queries(const fs::path &database) : impl(new Impl(database)) {}
 Queries::~Queries() = default;
@@ -146,7 +152,10 @@ std::string Queries::run(uint16_t opcode, std::string_view payload) {
             'thread_instance',e.thread_instance,'process_instance',e.process_instance,
             'endpoint',d.endpoint,'end_ns',stop.ts_ns,'latency_ns',CASE WHEN d.value='matched' THEN stop.ts_ns-e.ts_ns END,
             'algorithm_version',d.algorithm_version,'native_header',e.native_header,'low_cycles',e.low_cycles,
-            'native_key',e.native_key,'correlation_id',nullif(e.correlation,''),
+            'native_key',e.native_key,)sql";
+        sql += impl->comm ? "'peer_pid',e.peer_pid,'native_scope',nullif(e.native_scope,''),"
+                          : "'peer_pid',NULL,'native_scope',NULL,";
+        sql += R"sql('correlation_id',nullif(e.correlation,''),
             'quality',CASE WHEN e.type='TRACE_GAP' THEN 'gap' WHEN e.ts_ns IS NULL THEN 'uncalibrated'
                        ELSE coalesce(d.value,'observed') END),coalesce(e.ts_ns,-1),e.record_index
           FROM chosen e LEFT JOIN evidence d ON d.rowid=(SELECT x.rowid FROM evidence x

@@ -58,7 +58,8 @@
         "integer",
         "null"
       ],
-      "minimum": 0
+      "minimum": 0,
+      "description": "Owning process id. For native COMM events this is inferred from the running thread or null; the peer pid is in payload.peer_pid."
     },
     "tid": {
       "type": [
@@ -95,6 +96,7 @@
         "IPC_REPLY",
         "IPC_ERROR",
         "IPC_PULSE",
+        "THREAD_NAME",
         "USER_MARKER"
       ]
     },
@@ -122,7 +124,29 @@
             "integer",
             "null"
           ],
-          "minimum": 0
+          "minimum": 0,
+          "description": "Native COMM key word. Scope depends on opcode; see native_scope. Never a correlation id."
+        },
+        "native_scope": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "rcvid",
+            "tid",
+            "scoid",
+            null
+          ],
+          "description": "Scope of native_key: rcvid for SND/REC_MESSAGE, tid for REPLY/ERROR, scoid for pulses."
+        },
+        "peer_pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Peer pid carried by native COMM events. Top-level pid/tid always identify the event owner."
         }
       }
     },

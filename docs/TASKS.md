@@ -36,8 +36,8 @@ Setiap centang membutuhkan bukti yang dapat diperiksa. Catat hasil dan lingkunga
 
 ## Gerbang MVP
 
-- [ ] Ulangi alur boot → capture crash → import → inspeksi timeline dari fixture dan workload terdokumentasi. Periksa provenance, gap, idempotensi, dan seluruh kriteria P0.
-- [ ] Dokumentasikan overhead terukur dan keterbatasan, pastikan kehilangan data terdeteksi, dan periksa ketiadaan deployment secret. Lihat [kriteria penerimaan](PRD.md).
+- [x] Ulangi alur boot → capture crash → import → inspeksi timeline dari fixture dan workload terdokumentasi. Periksa provenance, gap, idempotensi, dan seluruh kriteria P0.
+- [x] Dokumentasikan overhead terukur dan keterbatasan, pastikan kehilangan data terdeteksi, dan periksa ketiadaan deployment secret. Lihat [kriteria penerimaan](PRD.md).
 
 ## Deteksi dan laporan
 

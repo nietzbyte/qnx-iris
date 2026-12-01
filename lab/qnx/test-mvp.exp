@@ -1,0 +1,96 @@
+#!/usr/bin/env expect
+# Non-TUI MVP gate check. Run from the repo root:
+#   expect lab/qnx/test-mvp.exp /path/to/image/output /path/to/image/output/disk-qemu
+# Boots QEMU directly (no run-iris.sh/boot-console.exp nesting) with a snapshot
+# disk, exercises daemon health, native fixture decode, recorder crash capture,
+# manifest/checksum, idempotent bundle import, irisctl provenance/IPC evidence,
+# daemon restart without duplication, and a clean shutdown.
+if {$argc != 2} { error "usage: expect lab/qnx/test-mvp.exp IMAGE_DIR DISK_IMAGE" }
+set timeout 180
+set image [file normalize [lindex $argv 0]]
+set disk [file normalize [lindex $argv 1]]
+
+proc see {pattern} {
+    expect {
+        -re $pattern { return $expect_out(buffer) }
+        timeout { error "timeout waiting for $pattern" }
+        eof { error "unexpected EOF waiting for $pattern" }
+    }
+}
+proc run_any {cmd} {
+    send -- "$cmd; rc=\$?; echo CHECK_done=\$rc\r"
+    return [see {CHECK_done=[0-9]+\r*\n}]
+}
+proc run_ok {cmd} {
+    set out [run_any $cmd]
+    if {![string match "*CHECK_done=0*" $out]} { error "guest check failed: $out" }
+    return $out
+}
+
+spawn qemu-system-x86_64 -accel tcg -machine pc -cpu max -m 1024 -smp 2 \
+    -kernel $image/ifs.bin -drive "file=$disk,format=raw,if=ide,snapshot=on" \
+    -nic none -display none -monitor none -serial mon:stdio -no-reboot
+see {Startup complete}
+send -- "export PATH=/data/iris:\$PATH LD_LIBRARY_PATH=/data/iris/lib:\$LD_LIBRARY_PATH TERM=qansi IRIS_DATA_DIR=/data/iris-state; cd /data/iris; echo IRIS_READY\r"
+see {IRIS_READY}
+
+set out [run_ok {uname -a | grep QNX}]
+puts "UNAME_OUTPUT_BEGIN\n$out\nUNAME_OUTPUT_END"
+
+run_ok {iris-analyzerd --data-dir /data/iris-state >/tmp/iris-analysis.log 2>&1 & echo $! >/tmp/iris-daemon.pid; for i in 1 2 3 4 5 6 7 8 9 10; do irisctl status --json 2>/dev/null | grep -q '"state":"ready"' && break; sleep 1; done; irisctl status --json | grep -q '"state":"ready"' && iris-analyzerd --health | grep -q '"state":"ready"'}
+set out [run_ok {irisctl status --json}]
+puts "HEALTH_OUTPUT_BEGIN\n$out\nHEALTH_OUTPUT_END"
+
+set out [run_ok {/data/iris/iris-analysis-test /data/iris/platform-smoke.kev}]
+puts "FIXTURE_OUTPUT_BEGIN\n$out\nFIXTURE_OUTPUT_END"
+
+run_ok {rm -rf /tmp/iris-mvp.db /tmp/iris-mvp.db-wal /tmp/iris-mvp.db-shm /tmp/iris-mvp-events.ndjson /tmp/iris-mvp-recorder.log /tmp/iris-mvp-recorder.pid /tmp/iris-mvp-incident-id /tmp/iris-mvp-incidents-before.txt /tmp/iris-mvp-timeline.json /tmp/iris-quality.txt /tmp/iris-ipc-window.json /tmp/iris-events-page.json /tmp/iris-incidents-before.json /tmp/iris-incidents-after.json}
+run_ok {: >/tmp/iris-mvp-incidents-before.txt; for d in /data/iris-state/spool/incident-*; do [ -d "$d" ] || continue; echo "${d##*/}" >> /tmp/iris-mvp-incidents-before.txt; done}
+
+run_ok {iris-recorder --config /data/iris/recorder.json --spool /data/iris-state/spool --tracelogger /data/iris/tracelogger --post-seconds 1 -- /data/iris/iris-ipc-smoke crash >/tmp/iris-mvp-recorder.log 2>&1 & echo $! >/tmp/iris-mvp-recorder.pid; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do grep -q sealed=true /tmp/iris-mvp-recorder.log && break; sleep 1; done; grep -q sealed=true /tmp/iris-mvp-recorder.log}
+run_ok {new_id=""; count=0; for d in /data/iris-state/spool/incident-*; do [ -d "$d" ] || continue; id=${d##*/}; if ! grep -Fxq "$id" /tmp/iris-mvp-incidents-before.txt; then new_id=$id; count=$((count+1)); fi; done; test "$count" -eq 1 && echo "$new_id" >/tmp/iris-mvp-incident-id && test -f "/data/iris-state/spool/$new_id/manifest.json"}
+
+set out [run_ok {mid=$(cat /tmp/iris-mvp-incident-id); cat "/data/iris-state/spool/$mid/manifest.json"}]
+puts "MANIFEST_OUTPUT_BEGIN\n$out\nMANIFEST_OUTPUT_END"
+run_ok {mid=$(cat /tmp/iris-mvp-incident-id); manifest="/data/iris-state/spool/$mid/manifest.json"; grep -q abnormal_exit "$manifest" && grep -q "signal.:9" "$manifest" && grep -q '"drop_markers":0' "$manifest" && grep -q '"missed_triggers_total":0' "$manifest" && grep -q '"sha256":"' "$manifest"}
+run_ok {mid=$(cat /tmp/iris-mvp-incident-id); manifest="/data/iris-state/spool/$mid/manifest.json"; trace="/data/iris-state/spool/$mid/trace.kev"; msum=$(sed -n 's/.*"sha256":"\([a-f0-9]*\)".*/\1/p' "$manifest"); fsum=$(openssl dgst -sha256 "$trace" | sed 's/.*= //'); echo MID=$mid; echo MANIFEST_SHA=$msum; echo FILE_SHA=$fsum; test "$msum" = "$fsum" && test ${#msum} -eq 64}
+
+run_ok {for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do irisctl incidents list --json 2>/dev/null | grep -q "$(cat /tmp/iris-mvp-incident-id)" && break; sleep 1; done; irisctl incidents list --json | tee /tmp/iris-incidents-before.json | grep -q "$(cat /tmp/iris-mvp-incident-id)"}
+set out [run_ok {cat /tmp/iris-incidents-before.json}]
+puts "INCIDENTS_OUTPUT_BEGIN\n$out\nINCIDENTS_OUTPUT_END"
+
+run_ok {mid=$(cat /tmp/iris-mvp-incident-id); irisctl --db /tmp/iris-mvp.db bundle import "/data/iris-state/spool/$mid"}
+run_ok {mid=$(cat /tmp/iris-mvp-incident-id); irisctl --db /tmp/iris-mvp.db bundle import "/data/iris-state/spool/$mid"}
+
+run_ok {mid=$(cat /tmp/iris-mvp-incident-id); msha=$(sed -n 's/.*"sha256":"\([a-f0-9]*\)".*/\1/p' "/data/iris-state/spool/$mid/manifest.json"); echo MID=$mid; echo MSHA=$msha; test -n "$mid" && test ${#msha} -eq 64}
+
+set out [run_ok {irisctl --db /tmp/iris-mvp.db events "$mid" --limit 64 --json}]
+puts "EVENTS_OUTPUT_BEGIN\n$out\nEVENTS_OUTPUT_END"
+run_ok {irisctl --db /tmp/iris-mvp.db events "$mid" --limit 64 --json > /tmp/iris-events-page.json && grep -q record_index /tmp/iris-events-page.json && grep -q native_header /tmp/iris-events-page.json && grep -q low_cycles /tmp/iris-events-page.json && grep -q parser_version /tmp/iris-events-page.json && grep -q sha256 /tmp/iris-events-page.json && grep -q correlation_id /tmp/iris-events-page.json}
+
+run_ok {cursor=""; i=1; : >/tmp/iris-quality.txt; while [ $i -le 40 ]; do if [ -z "$cursor" ]; then out=$(irisctl --db /tmp/iris-mvp.db events "$mid" --limit 64 --json); else set -- $cursor; out=$(irisctl --db /tmp/iris-mvp.db events "$mid" --limit 64 --after-ts $1 --after-seq $2 --json); fi; echo "$out" | grep -o '"quality":"[a-z]*"' >> /tmp/iris-quality.txt; cursor=$(echo "$out" | sed -n 's/.*"after_ts":\([0-9]*\),"after_seq":\([0-9]*\).*/\1 \2/p'); [ -z "$cursor" ] && break; i=$((i+1)); done; sort /tmp/iris-quality.txt | uniq -c}
+
+run_ok {cursor=""; i=1; : >/tmp/iris-mvp-timeline.json; while [ $i -le 40 ]; do if [ -z "$cursor" ]; then out=$(irisctl --db /tmp/iris-mvp.db timeline "$mid" --limit 64 --json); else set -- $cursor; out=$(irisctl --db /tmp/iris-mvp.db timeline "$mid" --limit 64 --after-ts $1 --after-seq $2 --json); fi; echo "$out" >> /tmp/iris-mvp-timeline.json; cursor=$(echo "$out" | sed -n 's/.*"after_ts":\([0-9]*\),"after_seq":\([0-9]*\).*/\1 \2/p'); [ -z "$cursor" ] && break; i=$((i+1)); done; grep -q '"type":"THREAD_STATE"' /tmp/iris-mvp-timeline.json && echo RUNNING_COUNT=$(grep -o '"state":"RUNNING"' /tmp/iris-mvp-timeline.json | wc -l) && echo UNKNOWN_COUNT=$(grep -o '"state":"UNKNOWN"' /tmp/iris-mvp-timeline.json | wc -l) && echo TRACE_GAP_COUNT=$(grep -o '"type":"TRACE_GAP"' /tmp/iris-mvp-timeline.json | wc -l) && grep -o '"state":"[A-Z_]*"' /tmp/iris-mvp-timeline.json | sort | uniq -c}
+
+run_ok {mid=$(cat /tmp/iris-mvp-incident-id); iris-trace-parser "/data/iris-state/spool/$mid" > /tmp/iris-mvp-events.ndjson && test $(grep -c marker-1 /tmp/iris-mvp-events.ndjson) -eq 3 && test $(grep marker-1 /tmp/iris-mvp-events.ndjson | grep -c '"type":"IPC_SEND"') -eq 1 && test $(grep marker-1 /tmp/iris-mvp-events.ndjson | grep -c '"type":"IPC_RECEIVE"') -eq 1 && test $(grep marker-1 /tmp/iris-mvp-events.ndjson | grep -c '"type":"IPC_REPLY"') -eq 1 && grep -o '"quality":"[a-z]*"' /tmp/iris-mvp-events.ndjson | sort | uniq -c}
+
+run_ok {t0=$(grep marker-1 /tmp/iris-mvp-events.ndjson | sed -n 's/.*"ts_ns":"\([0-9]*\)".*/\1/p' | sort -n | head -1); t1=$(grep marker-1 /tmp/iris-mvp-events.ndjson | sed -n 's/.*"ts_ns":"\([0-9]*\)".*/\1/p' | sort -n | tail -1); from=$((t0-2000000)); to=$((t1+2000000)); echo WINDOW=$from-$to; irisctl --db /tmp/iris-mvp.db ipc "$mid" --from $from --to $to --limit 64 --json > /tmp/iris-ipc-window.json; grep -o '"type":"IPC_[A-Z]*"' /tmp/iris-ipc-window.json > /tmp/mvp-types.txt; grep -o '"correlation_id":[a-z0-9"-]*' /tmp/iris-ipc-window.json > /tmp/mvp-corr.txt; paste /tmp/mvp-types.txt /tmp/mvp-corr.txt > /tmp/mvp-pairs.txt}
+
+run_ok {test $(grep -o '"correlation_id":"marker-1"' /tmp/iris-ipc-window.json | wc -l) -eq 3 && test $(grep -c 'IPC_SEND.*marker-1' /tmp/mvp-pairs.txt) -eq 1 && test $(grep -c 'IPC_RECEIVE.*marker-1' /tmp/mvp-pairs.txt) -eq 1 && test $(grep -c 'IPC_REPLY.*marker-1' /tmp/mvp-pairs.txt) -eq 1 && grep -q '"quality":"matched"' /tmp/iris-ipc-window.json && grep -q '"quality":"observed"' /tmp/iris-ipc-window.json && grep -q '"quality":"incomplete"' /tmp/iris-ipc-window.json}
+set out [run_ok {cat /tmp/iris-ipc-window.json}]
+puts "IPC_WINDOW_OUTPUT_BEGIN\n$out\nIPC_WINDOW_OUTPUT_END"
+
+run_ok {rpid=$(cat /tmp/iris-mvp-recorder.pid); kill -TERM "$rpid" || exit 1; wait "$rpid"; rrc=$?; test "$rrc" -eq 0 || exit 1; grep -q sealed=true /tmp/iris-mvp-recorder.log || exit 1; dpid=$(cat /tmp/iris-daemon.pid); kill -TERM "$dpid" || exit 1; wait "$dpid"; drc=$?; test "$drc" -eq 0 || exit 1; iris-analyzerd --data-dir /data/iris-state >/tmp/iris-analysis2.log 2>&1 & echo $! >/tmp/iris-daemon.pid; for i in 1 2 3 4 5 6 7 8 9 10; do irisctl status --json 2>/dev/null | grep -q '"state":"ready"' && break; sleep 1; done; irisctl status --json | grep -q '"state":"ready"'}
+run_ok {irisctl incidents list --json > /tmp/iris-incidents-after.json; grep -q "$mid" /tmp/iris-incidents-after.json && grep -q "$msha" /tmp/iris-incidents-after.json && test $(grep -o '"id":"incident-' /tmp/iris-incidents-after.json | wc -l) -eq 1}
+set out [run_ok {cat /tmp/iris-incidents-after.json}]
+puts "INCIDENTS_AFTER_RESTART_BEGIN\n$out\nINCIDENTS_AFTER_RESTART_END"
+
+send -- "sync; shutdown\r"
+expect {
+    eof {}
+    timeout { error "guest did not shut down" }
+}
+set status [wait]
+puts "QEMU_WAIT=$status"
+if {[llength $status] != 4 || [lrange $status 2 3] ne {0 0}} { error "unexpected QEMU exit: $status" }
+puts "PASS: mvp non-TUI gate"

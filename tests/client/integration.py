@@ -38,14 +38,15 @@ CREATE TABLE incidents(id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, manifest TEXT 
 CREATE TABLE events(incident TEXT NOT NULL REFERENCES incidents(id), record_index INTEGER NOT NULL,
   ts_ns INTEGER, cpu INTEGER NOT NULL, type TEXT NOT NULL, state TEXT, pid INTEGER, tid INTEGER,
   process_instance INTEGER, thread_instance INTEGER, native_key INTEGER, correlation TEXT,
-  native_header INTEGER NOT NULL, low_cycles INTEGER NOT NULL, PRIMARY KEY(incident,record_index));
+  native_header INTEGER NOT NULL, low_cycles INTEGER NOT NULL,
+  peer_pid INTEGER, native_scope TEXT, PRIMARY KEY(incident,record_index));
 CREATE INDEX events_by_time ON events(incident,ts_ns,record_index);
 CREATE TABLE evidence(incident TEXT NOT NULL, source INTEGER NOT NULL, endpoint INTEGER, kind TEXT NOT NULL,
   value TEXT NOT NULL, algorithm_version INTEGER NOT NULL,
   FOREIGN KEY(incident,source) REFERENCES events(incident,record_index),
   FOREIGN KEY(incident,endpoint) REFERENCES events(incident,record_index));
 CREATE INDEX evidence_by_source ON evidence(incident,source,kind);
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 """
 
 
@@ -60,11 +61,11 @@ def seed(path):
                        (incident, SHA, json.dumps(manifest), "/synthetic/trace.kev", revision))
 
         def event(seq, offset, kind, cpu=0, pid=None, tid=None, state=None,
-                  correlation=None, incident=INCIDENT):
+                  correlation=None, incident=INCIDENT, peer=None, scope=None):
             ts = None if offset is None else START + offset
-            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (incident, seq, ts, cpu, kind, state, pid, tid, pid, tid,
-                        17 if correlation else None, correlation, 42, seq))
+                        17 if correlation else None, correlation, 42, seq, peer, scope))
 
         event(1, None, "CLOCK")
         event(2, 0, "THREAD_STATE", 0, 7, 1, "RUNNING")
@@ -76,7 +77,7 @@ def seed(path):
         event(8, 17, "IPC_REPLY", 1, 8, 2, correlation="msg-1")
         event(9, 20, "TRACE_GAP", 1)
         event(10, 30, "IPC_PULSE", 1, 8, 2)
-        event(11, 35, "IPC_SEND", 1, 8, 2)
+        event(11, 35, "IPC_SEND", 1, 8, 2, peer=99, scope="rcvid")
         event(12, 40, "THREAD_EXIT", 0, 7, 1)
         db.executemany("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, 1)", (
             (INCIDENT, 2, 5, "schedule", "RUNNING"),
@@ -186,6 +187,10 @@ class CliTest(FixtureTest):
                           ("IPC_SEND", "incomplete", None, None, 1)])
         self.assertEqual(page["rows"][0]["correlation_id"], "msg-1")
         self.assertEqual(page["rows"][0]["end_ns"], START + 15)
+        self.assertEqual(page["rows"][4]["peer_pid"], 99)
+        self.assertEqual(page["rows"][4]["native_scope"], "rcvid")
+        self.assertIsNone(page["rows"][0]["peer_pid"])
+        self.assertIsNone(page["rows"][0]["native_scope"])
         self.assertIsNone(page["next"])
 
     def test_usage_errors(self):
@@ -210,7 +215,7 @@ class CliTest(FixtureTest):
         self.assertFalse(self.missing_db.exists())
         unsupported = self.root / "unsupported.db"
         with closing(sqlite3.connect(unsupported)) as db:
-            db.execute("PRAGMA user_version=2")
+            db.execute("PRAGMA user_version=3")
         result = self.command(IRISCTL, "--db", unsupported, "status", code=5)
         self.assertIn("unsupported analysis database version", result.stderr)
         if not sys.platform.startswith("qnx"):

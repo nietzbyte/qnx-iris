@@ -123,13 +123,14 @@ constexpr const char *schema = R"sql(
  CREATE TABLE events(incident TEXT NOT NULL REFERENCES incidents(id), record_index INTEGER NOT NULL,
    ts_ns INTEGER, cpu INTEGER NOT NULL, type TEXT NOT NULL, state TEXT, pid INTEGER, tid INTEGER,
    process_instance INTEGER, thread_instance INTEGER, native_key INTEGER, correlation TEXT,
-   native_header INTEGER NOT NULL, low_cycles INTEGER NOT NULL, PRIMARY KEY(incident,record_index));
+   native_header INTEGER NOT NULL, low_cycles INTEGER NOT NULL,
+   peer_pid INTEGER, native_scope TEXT, PRIMARY KEY(incident,record_index));
  CREATE INDEX events_by_time ON events(incident,ts_ns,record_index);
  CREATE TABLE evidence(incident TEXT NOT NULL, source INTEGER NOT NULL, endpoint INTEGER, kind TEXT NOT NULL,
    value TEXT NOT NULL, algorithm_version INTEGER NOT NULL,
    FOREIGN KEY(incident,source) REFERENCES events(incident,record_index),
    FOREIGN KEY(incident,endpoint) REFERENCES events(incident,record_index));
- PRAGMA user_version=1;
+ PRAGMA user_version=2;
 )sql";
 } // namespace
 
@@ -144,9 +145,16 @@ Store::Store(const fs::path &path) : impl(new Impl(path)) {
                 "IMMEDIATE");
         Statement version(db, "PRAGMA user_version");
         version.row();
-        if (version.number(0) == 0)
+        auto schema_version = version.number(0);
+        if (schema_version == 0)
             db.exec(schema);
-        else if (version.number(0) != 1)
+        else if (schema_version == 1) {
+            // v2 adds nullable COMM peer/scope columns; existing rows keep
+            // NULL, which reads as "not recorded" rather than a guess.
+            db.exec("ALTER TABLE events ADD COLUMN peer_pid INTEGER;"
+                    "ALTER TABLE events ADD COLUMN native_scope TEXT;"
+                    "PRAGMA user_version=2;");
+        } else if (schema_version != 2)
             throw std::runtime_error("unsupported database version");
         db.exec("CREATE INDEX IF NOT EXISTS evidence_by_source ON evidence(incident,source,kind); COMMIT");
     } catch (...) {
@@ -185,7 +193,8 @@ bool Store::import(const fs::path &directory, Decoder decode) {
         incident.bind(3, manifest);
         incident.bind(4, fs::absolute(directory / "trace.kev").string());
         incident.insert();
-        Statement insert(db, "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        Statement insert(db,
+                         "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         for (size_t i = 0; i < events.size(); ++i) {
             auto &e = events[i];
             insert.bind(1, id);
@@ -202,6 +211,8 @@ bool Store::import(const fs::path &directory, Decoder decode) {
             insert.bind(12, e.correlation);
             insert.bind(13, e.header);
             insert.bind(14, e.low_cycles);
+            insert.bind(15, e.peer);
+            insert.bind(16, e.native_scope);
             insert.insert();
         }
         Statement derived(db, "INSERT INTO evidence VALUES(?,?,?,?,?,1)");
@@ -233,7 +244,8 @@ void Store::write_events(const std::string &id, std::ostream &out) {
         'process_instance_id',incident||':p:'||process_instance,
         'thread_instance_id',incident||':t:'||thread_instance,'type',type,
         'correlation_id',nullif(correlation,''),
-        'payload',json_object('state',nullif(state,''),'native_key',native_key),
+        'payload',json_object('state',nullif(state,''),'native_key',native_key,
+          'native_scope',nullif(native_scope,''),'peer_pid',peer_pid),
         'source',json_object('artifact_id',sha256,'record_index',record_index,
           'parser_version',parser_version,'native_header',native_header,'low_cycles',low_cycles),
         'quality',CASE WHEN type='TRACE_GAP' THEN 'gap' WHEN ts_ns IS NULL THEN 'uncalibrated'

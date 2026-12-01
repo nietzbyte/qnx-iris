@@ -1,0 +1,77 @@
+#!/usr/bin/env expect
+# Native COMM reconstruction check on a fresh snapshot image.
+#   expect lab/qnx/test-comm.exp IMAGE_DIR DISK_IMAGE
+# Boots QEMU directly with a snapshot disk, runs the analysis-core unit tests
+# inside the guest, captures an iris-ipc-smoke crash incident, imports it, and
+# verifies COMM peer_pid/native_scope fields plus marker correlation through
+# irisctl. Ends with a clean shutdown.
+if {$argc != 2} { error "usage: expect lab/qnx/test-comm.exp IMAGE_DIR DISK_IMAGE" }
+set timeout 180
+set image [file normalize [lindex $argv 0]]
+set disk [file normalize [lindex $argv 1]]
+
+proc see {pattern} {
+    expect {
+        -re $pattern { return $expect_out(buffer) }
+        timeout { error "timeout waiting for $pattern" }
+        eof { error "unexpected EOF waiting for $pattern" }
+    }
+}
+proc run_any {cmd} {
+    send -- "$cmd; rc=\$?; echo CHECK_done=\$rc\r"
+    return [see {CHECK_done=[0-9]+\r*\n}]
+}
+proc run_ok {cmd} {
+    set out [run_any $cmd]
+    if {![string match "*CHECK_done=0*" $out]} { error "guest check failed: $out" }
+    return $out
+}
+
+spawn qemu-system-x86_64 -accel tcg -machine pc -cpu max -m 1024 -smp 2 \
+    -kernel $image/ifs.bin -drive "file=$disk,format=raw,if=ide,snapshot=on" \
+    -nic none -display none -monitor none -serial mon:stdio -no-reboot
+see {Startup complete}
+send -- "export PATH=/data/iris:\$PATH LD_LIBRARY_PATH=/data/iris/lib:\$LD_LIBRARY_PATH TERM=qansi IRIS_DATA_DIR=/data/iris-state; cd /data/iris; echo IRIS_READY\r"
+see {IRIS_READY}
+
+set out [run_ok {/data/iris/iris-analysis-test}]
+puts "ANALYSIS_TEST_OUTPUT_BEGIN\n$out\nANALYSIS_TEST_OUTPUT_END"
+
+run_ok {iris-analyzerd --data-dir /data/iris-state >/tmp/iris-analysis.log 2>&1 & echo $! >/tmp/iris-daemon.pid; for i in 1 2 3 4 5 6 7 8 9 10; do irisctl status --json 2>/dev/null | grep -q '"state":"ready"' && break; sleep 1; done; irisctl status --json | grep -q '"state":"ready"'}
+
+run_ok {iris-recorder --config /data/iris/recorder.json --spool /data/iris-state/spool --tracelogger /data/iris/tracelogger --post-seconds 1 -- /data/iris/iris-ipc-smoke crash >/tmp/iris-comm-recorder.log 2>&1 & echo $! >/tmp/iris-comm-recorder.pid; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do grep -q sealed=true /tmp/iris-comm-recorder.log && break; sleep 1; done; grep -q sealed=true /tmp/iris-comm-recorder.log}
+run_ok {for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do irisctl incidents list --json 2>/dev/null | grep -q incident- && break; sleep 1; done; irisctl incidents list --json | tee /tmp/iris-comm-incidents.json | grep -q incident-}
+
+run_ok {mid=$(irisctl incidents list --json | sed -n 's/.*"id":"\(incident-[A-Za-z0-9]*\)".*/\1/p' | head -1); echo "$mid" >/tmp/iris-comm-id; trace="/data/iris-state/spool/$mid/trace.kev"; test -f "$trace" && echo MID=$mid && /data/iris/iris-analysis-test "$trace" | tee /tmp/iris-comm-decode.txt}
+run_ok {/data/iris/iris-analysis-test /data/iris/platform-smoke.kev | tee /tmp/iris-fixture-decode.txt}
+run_ok {grep -q 'IPC_SEND=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'IPC_RECEIVE=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'IPC_REPLY=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'IPC_ERROR=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'IPC_PULSE=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'PROCESS_CREATE=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'PROCESS_EXIT=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'THREAD_NAME=[1-9]' /tmp/iris-comm-decode.txt && grep -q 'THREAD_CREATE=[1-9]' /tmp/iris-comm-decode.txt}
+set out [run_ok {cat /tmp/iris-comm-incidents.json}]
+puts "INCIDENTS_OUTPUT_BEGIN\n$out\nINCIDENTS_OUTPUT_END"
+set out [run_ok {cat /tmp/iris-comm-decode.txt /tmp/iris-fixture-decode.txt}]
+puts "DECODE_HISTOGRAM_BEGIN\n$out\nDECODE_HISTOGRAM_END"
+
+run_ok {mid=$(cat /tmp/iris-comm-id); irisctl --db /tmp/iris-comm.db bundle import "/data/iris-state/spool/$mid"}
+run_ok {mid=$(cat /tmp/iris-comm-id); irisctl --db /tmp/iris-comm.db bundle import "/data/iris-state/spool/$mid"}
+
+run_any {mid=$(cat /tmp/iris-comm-id); irisctl --db /tmp/iris-comm.db ipc "$mid" --limit 64 --json > /tmp/iris-comm-ipc.json}
+set out [run_ok {cat /tmp/iris-comm-ipc.json}]
+puts "IPC_FIRST_PAGE_BEGIN\n$out\nIPC_FIRST_PAGE_END"
+
+run_ok {mid=$(cat /tmp/iris-comm-id); iris-trace-parser "/data/iris-state/spool/$mid" > /tmp/iris-comm-events.ndjson && test $(grep -c marker-1 /tmp/iris-comm-events.ndjson) -eq 3}
+run_ok {mid=$(cat /tmp/iris-comm-id); t0=$(grep marker-1 /tmp/iris-comm-events.ndjson | sed -n 's/.*"ts_ns":"\([0-9]*\)".*/\1/p' | sort -n | head -1); t1=$(grep marker-1 /tmp/iris-comm-events.ndjson | sed -n 's/.*"ts_ns":"\([0-9]*\)".*/\1/p' | sort -n | tail -1); from=$((t0-2000000)); to=$((t1+2000000)); irisctl --db /tmp/iris-comm.db ipc "$mid" --from $from --to $to --limit 64 --json > /tmp/iris-comm-ipc.json; test $(grep -o '"correlation_id":"marker-1"' /tmp/iris-comm-ipc.json | wc -l) -eq 3 && grep -q '"quality":"matched"' /tmp/iris-comm-ipc.json && grep -q '"quality":"observed"' /tmp/iris-comm-ipc.json && grep -q '"quality":"incomplete"' /tmp/iris-comm-ipc.json && test $(grep -o '"native_scope":"rcvid"' /tmp/iris-comm-ipc.json | wc -l) -ge 2 && test $(grep -o '"native_scope":"tid"' /tmp/iris-comm-ipc.json | wc -l) -ge 1 && test $(grep -o '"peer_pid":[1-9]' /tmp/iris-comm-ipc.json | wc -l) -ge 3}
+set out [run_ok {cat /tmp/iris-comm-ipc.json}]
+puts "IPC_WINDOW_OUTPUT_BEGIN\n$out\nIPC_WINDOW_OUTPUT_END"
+
+run_ok {mid=$(cat /tmp/iris-comm-id); irisctl --db /tmp/iris-comm.db events "$mid" --limit 64 --json | grep -o '"peer_pid":[0-9null]*\|"native_scope":"[a-z]*"' | sort | uniq -c | head -20}
+
+run_ok {rpid=$(cat /tmp/iris-comm-recorder.pid); kill -TERM "$rpid" || exit 1; wait "$rpid"; test $? -eq 0 || exit 1; dpid=$(cat /tmp/iris-daemon.pid); kill -TERM "$dpid" || exit 1; wait "$dpid"; test $? -eq 0 || exit 1}
+
+send -- "sync; shutdown\r"
+expect {
+    eof {}
+    timeout { error "guest did not shut down" }
+}
+set status [wait]
+puts "QEMU_WAIT=$status"
+if {[llength $status] != 4 || [lrange $status 2 3] ne {0 0}} { error "unexpected QEMU exit: $status" }
+puts "PASS: native COMM reconstruction gate"
