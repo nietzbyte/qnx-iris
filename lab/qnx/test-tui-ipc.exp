@@ -1,0 +1,71 @@
+#!/usr/bin/env expect
+# Run from the repo root: expect lab/qnx/test-tui-ipc.exp /path/to/prepared/image
+if {$argc != 1} { error "usage: expect lab/qnx/test-tui-ipc.exp /path/to/prepared/image" }
+
+proc see {pattern seconds} {
+    set timeout $seconds
+    expect {
+        -re {IPC_PID_missing} {error "launcher daemon PID not found"}
+        -re $pattern {return}
+        timeout {error "timeout waiting for $pattern"}
+        eof {error "unexpected EOF waiting for $pattern"}
+    }
+}
+
+set image [file normalize [lindex $argv 0]]
+foreach file {ifs.bin disk-qemu} {
+    if {![file isfile $image/$file]} {error "prepared image is missing $image/$file"}
+}
+set test_dir [exec mktemp -d /tmp/iris-tui-ipc.XXXXXX]
+file link -symbolic $test_dir/image $image
+set env(IRIS_LAB_DIR) $test_dir
+
+set result [catch {
+    spawn -noecho ./lab/qnx/run-iris.sh --snapshot
+    see {IRIS \| Native} 95
+    see {State: ready} 15
+    send -- "q"
+    see {IRIS lab: type iris to reopen} 10
+
+    # Allow the initial view to load, then hold each fault across multiple
+    # Overview polls (5 s between polls, 1 s native IPC timeout).
+    # $! is the daemon started by guest-session.sh in this shell.
+    send -- {d=$!; if [ -n "$d" ] && pidin -p "$d" arg | grep -q iris-analyzerd; then (sleep 6; kill -STOP "$d" && sleep 12 && kill -KILL "$d" && sleep 12 && exec iris-analyzerd --data-dir "$IRIS_DATA_DIR") </dev/null >/tmp/iris-ipc-test.log 2>&1 & before=$(stty -g); LINES=30 COLUMNS=120 iris && test "$before" = "$(stty -g)" && printf 'IPC_TTY_%s\n' restored; else printf 'IPC_PID_%s\n' missing; fi}
+    send -- "\r"
+    see {IRIS \| Native} 10
+    see {State: ready} 5
+    see {Stale: MsgSend:[^\r\n]*[Tt]imed out[^\r\n]*\(r retries\)} 16
+    send -- "?"
+    see {Navigation} 3
+    send -- "?"
+    # Reset the view so seeing ready again requires a fresh successful query,
+    # not just a repaint of the cached dashboard.
+    send -- "1"
+    see {Loading\.\.\.} 3
+    see {name_open:} 18
+    see {State: ready} 18
+    send -- "2"
+    see {incident-Demo01} 8
+    send -- "q"
+    see {IPC_TTY_restored} 8
+
+    send -- "shutdown\r"
+    set timeout 25
+    expect {
+        eof {
+            set status [wait]
+            unset spawn_id
+            if {[llength $status] != 4 || [lrange $status 2 3] ne {0 0}} {
+                error "unexpected QEMU exit: $status"
+            }
+        }
+        timeout {error "guest did not shut down"}
+    }
+} reason]
+if {[info exists spawn_id]} { catch {close}; catch {wait -nowait} }
+file delete -force $test_dir
+if {$result} {
+    puts stderr "TUI IPC test failed: $reason"
+    exit 1
+}
+puts "PASS: native TUI timeout, disconnect, recovery, and terminal restoration"

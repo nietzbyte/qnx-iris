@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <sys/wait.h>
@@ -62,6 +63,95 @@ Event record(Number index, Number ns, std::string type, std::string state = {}) 
     e.tid = 2;
     return e;
 }
+void deadlines() {
+    auto release = [](Number index, Maybe ns, Number budget, Number task = 1, Number job = 7) {
+        Event e;
+        e.index = index;
+        e.ns = ns;
+        e.type = "TASK_RELEASE";
+        e.task_id = task;
+        e.job_id = job;
+        e.relative_deadline_ns = budget;
+        return e;
+    };
+    auto complete = [](Number index, Maybe ns, Number task = 1, Number job = 7) {
+        Event e;
+        e.index = index;
+        e.ns = ns;
+        e.type = "TASK_COMPLETE";
+        e.task_id = task;
+        e.job_id = job;
+        return e;
+    };
+    auto findings = [](Events events) {
+        std::vector<Derived> rows;
+        for (const auto &d : reconstruct(events).findings)
+            if (d.kind == "deadline") rows.push_back(d);
+        return rows;
+    };
+    Database db(":memory:");
+    auto check = [&](const Derived &d, std::string_view status, Maybe absolute, Maybe lateness,
+                     const char *message) {
+        Statement q(db, R"sql(SELECT json_extract(?1,'$.status'),
+            json_type(?1,'$.absolute_deadline_ns'), json_extract(?1,'$.absolute_deadline_ns'),
+            json_type(?1,'$.lateness_ns'), json_extract(?1,'$.lateness_ns'))sql");
+        q.bind(1, d.value);
+        expect(q.row() && q.text(0) == status, message);
+        // Indeterminate findings may still know the absolute deadline from a valid release.
+        if (q.text(1) == "null")
+            expect(!absolute || status == "indeterminate", message);
+        else
+            expect(q.text(1) == "integer" && absolute && q.number(2) == *absolute, message);
+        expect(lateness ? q.text(3) == "integer" && q.number(4) == *lateness : q.text(3) == "null",
+               message);
+    };
+
+    // Interleave tasks sharing a job ID and jobs sharing a task ID. Callback order
+    // differs from timestamp order; endpoints must still name the original records.
+    auto rows = findings({release(10, 100, 20), release(11, 101, 5, 2), complete(12, 109, 2),
+                          complete(13, 120), complete(14, 115, 1, 8), release(15, 110, 10, 1, 8)});
+    expect(rows.size() == 3, "expected one deadline per task and job");
+    auto closed = [&](Number source, Number end, const char *status, Number absolute, Number late) {
+        auto it = std::find_if(rows.begin(), rows.end(), [&](const Derived &d) { return d.source == source; });
+        expect(it != rows.end() && it->end == end, "wrong deadline release or completion endpoint");
+        check(*it, status, absolute, late, "wrong completed deadline");
+    };
+    closed(10, 13, "on_time", 120, 0);
+    closed(11, 12, "late", 106, 3);
+    closed(15, 14, "on_time", 120, 0);
+
+    auto observed = [](Number index, Number ns) { return record(index, ns, "THREAD_STATE", "READY"); };
+    auto gap = record(2, 105, "TRACE_GAP");
+    expect(findings({observed(1, 100), observed(2, 200)}).empty(), "deadline without markers");
+    rows = findings({release(1, 100, 10), observed(2, 111), record(3, 112, "TRACE_GAP"), observed(4, 200)});
+    expect(rows.size() == 1 && rows[0].source == 1 && rows[0].end == 2,
+           "open deadline needs an observation in the release segment");
+    check(rows[0], "open_violation", 110, {}, "open deadline must not invent completion lateness");
+
+    auto unknown = [&](Events events, Maybe absolute, const char *message) {
+        auto result = findings(std::move(events));
+        expect(result.size() == 1, message);
+        check(result.front(), "indeterminate", absolute, {}, message);
+    };
+    unknown({release(1, 100, 10), observed(2, 110)}, 110, "open observation exactly at deadline");
+    unknown({release(1, 100, 10), gap, observed(3, 120)}, 110, "observation only past gap");
+    unknown({release(1, 100, 10), gap, complete(3, 120)}, 110, "gap between markers");
+    unknown({complete(1, 120)}, {}, "completion without release");
+    unknown({release(1, 100, 10), complete(2, 99)}, 110, "completion timestamp before release");
+    unknown({release(1, {}, 10), complete(2, 120)}, {}, "uncalibrated release");
+    unknown({release(1, 100, 10), complete(2, {}), observed(3, 120)}, 110, "uncalibrated completion");
+    unknown({release(1, 100, 10), release(2, 100, 10), complete(3, 120)}, 110, "duplicate release");
+    unknown({release(1, 100, 10), complete(2, 108), complete(3, 120)}, 110, "duplicate completion");
+    unknown({release(1, 100, 10), complete(2, 101), record(3, 102, "TRACE_GAP"),
+             release(4, 100, 10), complete(5, 101)}, 110, "job reused across segments in one capture");
+
+    const auto max = std::numeric_limits<Number>::max();
+    rows = findings({release(1, max - 10, 10), complete(2, max)});
+    expect(rows.size() == 1, "maximum representable deadline");
+    closed(1, 2, "on_time", max, 0);
+    unknown({release(1, max - 10, 11), complete(2, max)}, {}, "overflowing absolute deadline");
+}
+
 Events fixture(const fs::path &path) {
     std::ifstream in(path);
     std::string data;
@@ -150,20 +240,30 @@ Events comm_fixture(const fs::path &) {
     events[15].pid.reset(); events[15].tid.reset();
     return events;
 }
-Events crash(const fs::path &) {
+[[noreturn]] void interrupt_writer() {
     kill(getpid(), SIGKILL);
     _exit(42);
+}
+Events crash(const fs::path &path) {
+    unlink(path.c_str()); // Store's staged-file cleanup cannot run after SIGKILL.
+    interrupt_writer();
+}
+
+std::string capture(const fs::path &dir, Number drop_markers = 0) {
+    fs::create_directory(dir);
+    std::ofstream(dir / "trace.kev") << "abc";
+    const std::string manifest = R"({"schema_version":1,"incident_id":")" + dir.filename().string() +
+        R"(","trace":"trace.kev","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","capture_mode":"ring","clock_domain":"target-monotonic","armed_ns":"1","trigger_ns":"2","stop_requested_ns":"3","previous_stop_requested_ns":null,"actual_pretrigger_ns":null,"pre_trigger_seconds_target":30,"drop_markers":)" +
+        std::to_string(drop_markers) + R"(,"missed_triggers_total":0,"manual_signals":1,"child_exit":null})";
+    std::ofstream(dir / "manifest.json") << manifest;
+    return manifest;
 }
 
 void storage(const fs::path &root) {
     auto dir = root / "incident-abc123";
-    fs::create_directory(dir);
     auto trace = dir / "trace.kev";
-    std::ofstream(trace) << "abc";
-    std::string manifest =
-        R"({"schema_version":1,"incident_id":"incident-abc123","trace":"trace.kev","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","capture_mode":"ring","clock_domain":"target-monotonic","armed_ns":"1","trigger_ns":"2","stop_requested_ns":"3","previous_stop_requested_ns":null,"actual_pretrigger_ns":null,"pre_trigger_seconds_target":30,"drop_markers":0,"missed_triggers_total":0,"manual_signals":1,"child_exit":null})";
+    auto manifest = capture(dir);
     auto meta = dir / "manifest.json";
-    std::ofstream(meta) << manifest;
     auto db = root / "db";
     {
         Store store(db);
@@ -222,11 +322,7 @@ void storage(const fs::path &root) {
     // Native COMM fixture: peer pid must not become the owner, receive-side
     // events stay unattributed, and scoped keys must not correlate.
     auto dir2 = root / "incident-def456";
-    fs::create_directory(dir2);
-    std::ofstream(dir2 / "trace.kev") << "abc";
-    std::string manifest2 =
-        R"({"schema_version":1,"incident_id":"incident-def456","trace":"trace.kev","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","capture_mode":"ring","clock_domain":"target-monotonic","armed_ns":"1","trigger_ns":"2","stop_requested_ns":"3","previous_stop_requested_ns":null,"actual_pretrigger_ns":null,"pre_trigger_seconds_target":30,"drop_markers":0,"missed_triggers_total":0,"manual_signals":1,"child_exit":null})";
-    std::ofstream(dir2 / "manifest.json") << manifest2;
+    capture(dir2);
     expect(reopened.import(dir2, comm_fixture), "native COMM import");
     Database comm_db(db, SQLITE_OPEN_READONLY);
     auto cn = [&](const char *sql) {
@@ -282,8 +378,7 @@ void storage(const fs::path &root) {
     expect(cn("SELECT count(*) FROM evidence e JOIN events v ON v.incident=e.incident AND v.record_index=e.source WHERE v.incident='incident-def456' AND e.value='pulse'") == 2,
            "pulse findings per pulse event");
 
-    // Schema v1 -> v2 migration: a populated v1 database must keep every row,
-    // gain nullable peer_pid/native_scope columns, and accept new writes.
+    // Upgrade a populated v1 database without changing its evidence or provenance.
     auto legacy_path = root / "legacy.db";
     {
         Database legacy(legacy_path);
@@ -328,19 +423,138 @@ void storage(const fs::path &root) {
         q.row();
         return q.number(0);
     };
-    expect(mn("PRAGMA user_version") == 2, "migration did not set user_version=2");
+    expect(mn("PRAGMA user_version") == 3, "migration did not set user_version=3");
     expect(mn("SELECT count(*) FROM events WHERE incident='incident-old01'") == 3,
            "migration lost pre-existing rows");
     expect(mn("SELECT count(*) FROM events WHERE incident='incident-old01' AND pid=42 AND tid=2") == 3,
            "migration corrupted existing columns");
     expect(mn("SELECT count(*) FROM events WHERE incident='incident-old01' AND peer_pid IS NULL AND native_scope IS NULL") == 3,
            "migrated rows must keep NULL peer/scope");
+    expect(mn("SELECT count(*) FROM events WHERE incident='incident-old01' AND task_id IS NULL AND job_id IS NULL AND relative_deadline_ns IS NULL") == 3,
+           "migration must not invent deadline marker data");
+    expect(mn("SELECT parser_version FROM incidents WHERE id='incident-old01'") == 1 &&
+           mn("SELECT parser_version FROM incidents WHERE id='incident-def456'") == 2,
+           "imports must retain their own parser profile");
     expect(mn("SELECT count(*) FROM evidence WHERE incident='incident-old01'") == 1,
            "migration lost evidence rows");
     expect(mn("SELECT count(*) FROM events WHERE incident='incident-def456' AND peer_pid IS NOT NULL") == 8,
            "writes after migration populate peer_pid");
     expect(mn("SELECT count(*) FROM pragma_table_info('events') WHERE name IN('peer_pid','native_scope')") == 2,
            "migration added COMM columns");
+}
+
+constexpr Number events_per_capture = 256;
+Events bounded_fixture(const fs::path &path) {
+    auto events = fixture(path);
+    for (Number i = events.size(); i < events_per_capture; ++i)
+        events.push_back(record(i, 30 + i, "USER_MARKER"));
+    return events;
+}
+
+// Register only in the child. Arm after a successful commit, then interrupt
+// the next Store import after SQLite has inserted rows but before COMMIT.
+int inserts_until_crash = 0;
+int interrupt_on_insert(sqlite3 *db, char **, const sqlite3_api_routines *) {
+    sqlite3_update_hook(db, [](void *, int op, const char *, const char *table, sqlite3_int64) {
+        if (inserts_until_crash && op == SQLITE_INSERT && std::string_view(table) == "events" &&
+            --inserts_until_crash == 0)
+            interrupt_writer();
+    }, nullptr);
+    return SQLITE_OK;
+}
+
+void sustained_storage(const fs::path &root) {
+    constexpr int rounds = 3, batch_size = 8;
+    const auto db = root / "sustained.db";
+    auto dir = [&](int i) { return root / ("incident-" + std::to_string(100000 + i)); };
+    auto audit = [&](Database &reader, int committed) {
+        Statement rows(reader, R"sql(
+          SELECT id, json_extract(manifest,'$.drop_markers'),
+            (SELECT count(*) FROM events WHERE incident=id AND record_index BETWEEN 0 AND ?1),
+            (SELECT count(*) FROM events WHERE incident=id),
+            (SELECT count(*) FROM events WHERE incident=id AND type='TRACE_GAP' AND record_index=3),
+            (SELECT count(*) FROM evidence WHERE incident=id AND source=3 AND endpoint IS NULL
+              AND kind='coverage' AND value='UNKNOWN'),
+            (SELECT count(*) FROM evidence WHERE incident=id AND value='matched')
+          FROM incidents ORDER BY id)sql");
+        rows.bind(1, events_per_capture - 1);
+        for (int i = 0; i < committed; ++i) {
+            expect(rows.row() && rows.text(0) == dir(i).filename().string(), "missing committed incident");
+            expect(rows.number(2) == events_per_capture && rows.number(3) == events_per_capture,
+                   "missing or extra event indexes");
+            expect(rows.number(1) == 1 && rows.number(4) == 1 && rows.number(5) == 1,
+                   "missing manifest drop marker, gap event, or unknown coverage");
+            expect(rows.number(6) == 2, "missing or duplicated IPC evidence");
+        }
+        expect(!rows.row(), "unexpected incident in reader snapshot");
+    };
+
+    capture(dir(0), 1);
+    {
+        Store writer(db);
+        expect(writer.import(dir(0), bounded_fixture), "snapshot seed import failed");
+    }
+    int committed = 1;
+    for (int round = 0; round < rounds; ++round) {
+        for (int i = committed; i < committed + batch_size + 2; ++i) capture(dir(i), 1);
+        {
+            Store writer(db);
+            Database reader(db, SQLITE_OPEN_READONLY);
+            reader.exec("BEGIN");
+            {
+                // Keep a stepped cursor as well as the snapshot open across all eight commits.
+                Statement scan(reader, "SELECT record_index FROM events WHERE incident=? ORDER BY record_index");
+                scan.bind(1, dir(0).filename().string());
+                expect(scan.row() && scan.number(0) == 0, "could not start overlapping event scan");
+                for (int i = 0; i < batch_size; ++i) {
+                    expect(writer.import(dir(committed + i), bounded_fixture), "batch import failed");
+                    expect(scan.row() && scan.number(0) == i + 1, "overlapping event scan lost its place");
+                    audit(reader, committed);
+                }
+            }
+            reader.exec("COMMIT");
+            committed += batch_size;
+            audit(reader, committed);
+        } // No SQLite handles are inherited across fork.
+
+        auto child = fork();
+        expect(child >= 0, "recovery fork failed");
+        if (child == 0) {
+            try {
+                expect(sqlite3_auto_extension(reinterpret_cast<void (*)()>(interrupt_on_insert)) == SQLITE_OK,
+                       "could not register child interruption hook");
+                Store writer(db);
+                expect(writer.import(dir(committed), bounded_fixture), "child commit failed");
+                inserts_until_crash = 32;
+                writer.import(dir(committed + 1), bounded_fixture);
+            } catch (const std::exception &e) {
+                std::cerr << "recovery child: " << e.what() << '\n';
+            }
+            _exit(42);
+        }
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        expect(waited == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+               "writer did not die during event insertion");
+        ++committed; // The child's preceding commit must survive; the next import must not.
+        {
+            Store recovered(db);
+            Database reader(db, SQLITE_OPEN_READONLY);
+            audit(reader, committed);
+            Statement integrity(reader, "PRAGMA integrity_check");
+            expect(integrity.row() && integrity.text(0) == "ok" && !integrity.row(),
+                   "integrity check failed after writer interruption");
+            Statement fk(reader, "PRAGMA foreign_key_check");
+            expect(!fk.row(), "foreign key check failed after writer interruption");
+            expect(!recovered.import(dir(committed - 1), bounded_fixture), "child commit was not idempotent");
+            expect(recovered.import(dir(committed), bounded_fixture), "interrupted incident could not be retried");
+            expect(!recovered.import(dir(committed), bounded_fixture), "retried import was not idempotent");
+            audit(reader, ++committed);
+        }
+    }
 }
 } // namespace
 int main(int argc, char **argv) try {
@@ -389,10 +603,12 @@ int main(int argc, char **argv) try {
         ~Cleanup() { fs::remove_all(p); }
     } cleanup{path};
     codec();
+    deadlines();
     expect(nanoseconds(999000000, 999000000) == 1000000000, "SAT calibration");
     rejects([] { nanoseconds(1, 0); });
     rejects([] { nanoseconds(UINT64_MAX, 1); });
     storage(path);
+    sustained_storage(path);
     std::cout << "analysis core, storage recovery and protocol passed\n";
     return 0;
 } catch (const std::exception &e) {

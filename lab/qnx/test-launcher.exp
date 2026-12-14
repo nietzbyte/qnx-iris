@@ -15,6 +15,21 @@ proc see {pattern} {
     }
 }
 
+proc see_query {pattern} {
+    # The emulated guest can time out under host load; retry like an operator would.
+    set retries 0
+    expect {
+        -re $pattern {return}
+        -re {\(r retries\)} {
+            if {[incr retries] > 2} {error "query failed while waiting for $pattern"}
+            send -- "r"
+            exp_continue
+        }
+        timeout {error "timeout waiting for $pattern"}
+        eof {error "unexpected EOF waiting for $pattern"}
+    }
+}
+
 proc step {command} {
     send -- "$command; rc=\$?; printf '\nCHECK_%s=%s\n' done \"\$rc\"\r"
     set output [see {CHECK_done=[0-9]+\r*\n}]
@@ -27,7 +42,31 @@ proc boot {args} {
     set ::spawn_id $spawn_id
     see {IRIS \| Native}
     see {State: ready}
-    see {\[Enter\] Browse incidents}
+    see {\[Enter\] (Browse incidents|Read what happened)}
+    send -- "2"
+    see {incident-Demo01}
+    if {[info exists ::id] && $args eq {} && [string compare $::id incident-Demo01] < 0} {
+        send -- "]"
+    }
+    send -- "\r"
+    see_query {Demo recording}
+    see {Root cause not established}
+    if {![info exists ::id]} {
+        send -- "2"
+        see {incident-Demo02}
+        see {Row 1/2}
+        send -- "]"
+        after 250
+        send -- "\r"
+        see_query {Missed deadline \(controlled lab test\)}
+        see {21\.695ms after its deadline}
+        see {The deadline passed}
+        see {The job finished}
+        see {deliberately waited 20 ms}
+        send -- "\t\r"
+        see_query {Exact record linked from the summary}
+        see {event_id: incident-Demo02:4332}
+    }
     send -- "q"
     see {IRIS lab: type iris to reopen}
     step {test "$TERM" = qansi && test "$IRIS_DATA_DIR" = /data/iris-state && ! pidin arg | grep -q '[i]ris-recorder'}
@@ -49,26 +88,48 @@ proc shutdown {} {
 
 if {[catch {
     boot
-    step {irisctl incidents list --json | grep -F '"rows":[]'}
+    step {grep -F 'incident-Demo01: {"imported":true}' /tmp/iris-seed.log && grep -F 'incident-Demo02: {"imported":true}' /tmp/iris-seed.log}
+    step {irisctl events incident-Demo01 --limit 1 --json | grep -F '"event_id":"incident-Demo01:'}
+    step {irisctl events incident-Demo02 --type TASK_RELEASE --json >/tmp/iris-demo-release.json && grep -F '"status":"on_time"' /tmp/iris-demo-release.json && grep -F '"lateness_ns":21695347' /tmp/iris-demo-release.json}
+    step {TMPDIR=/data iris-analysis-test /data/iris/platform-smoke.kev}
+    send -- "before=\$(stty -g); LINES=30 COLUMNS=120 iris; test \"\$before\" = \"\$(stty -g)\" && printf 'TIMELINE_%s\\n' restored\r"
+    see {Browse incidents}
+    send -- "3"
+    see {inspect}
+    send -- "\r"
+    see {ACTIVITY TIMELINE}
+    see {Elapsed in view}
+    see {Trace gap}
+    see {EVENT INSPECTOR}
+    send -- "q"
+    see {TIMELINE_restored}
     step {iris-recorder --config /data/iris/recorder.json --tracelogger /data/iris/tracelogger --post-seconds 1 >/tmp/iris-test-recorder.log 2>&1 & r=$!; for i in 1 2 3 4 5; do grep -q state=Armed /tmp/iris-test-recorder.log && break; sleep 1; done; grep -q state=Armed /tmp/iris-test-recorder.log && kill -s USR1 "$r" && iris-pipe-baseline}
     step {for i in 1 2 3 4 5 6 7 8; do grep -q sealed=true /tmp/iris-test-recorder.log && break; sleep 1; done; grep -q sealed=true /tmp/iris-test-recorder.log && kill -TERM "$r" && wait "$r"}
-    set rows [step {for i in 1 2 3 4 5; do irisctl incidents list --json >/tmp/iris-results.json && grep -q 'incident-' /tmp/iris-results.json && break; sleep 1; done; grep -q 'incident-' /tmp/iris-results.json && cat /tmp/iris-results.json}]
-    if {![regexp {"id":"(incident-[[:alnum:]]+)",.*?"sha256":"([a-f0-9]{64})"} $rows -> id sha]} {
+    set rows [step {for i in 1 2 3 4 5; do irisctl incidents list --json >/tmp/iris-results.json && tr '\173' '\n' </tmp/iris-results.json | grep -F '"trigger":"manual"' | grep -v 'incident-Demo02' && break; sleep 1; done; tr '\173' '\n' </tmp/iris-results.json | grep -F '"trigger":"manual"' | grep -v 'incident-Demo02'}]
+    if {![regexp {"id":"(incident-(?!Demo02)[[:alnum:]]+)","trigger":"manual",[^\}]*?"sha256":"([a-f0-9]{64})"} $rows -> id sha] || $id eq "incident-Demo01"} {
         error "missing incident ID or digest in $rows"
     }
+    step "irisctl incidents show $id --json | grep -E '\"trigger_unix_seconds\":\[1-9\]\[0-9\]*'"
+    step {irisctl --db /data/iris-state/iris.sqlite3 database backup /data/verified.sqlite3 && irisctl --db /data/verified.sqlite3 database backup /data/restored.sqlite3}
+    step "irisctl --db /data/restored.sqlite3 incidents show $id --json >/tmp/restored.json && irisctl incidents show $id --json >/tmp/live.json && cmp /tmp/restored.json /tmp/live.json"
     shutdown
 
     boot
+    step {grep -F 'incident-Demo01: {"imported":false}' /tmp/iris-seed.log && grep -F 'incident-Demo02: {"imported":false}' /tmp/iris-seed.log}
     set rows [step {irisctl incidents list --json}]
-    if {[regexp -all {"id":"incident-} $rows] != 1 || [string first $id $rows] < 0 || [string first $sha $rows] < 0} {
-        error "restart did not preserve the same single incident: $rows"
+    if {[regexp -all {"id":"incident-} $rows] != 3 || [string first $id $rows] < 0 || [string first $sha $rows] < 0} {
+        error "restart did not preserve both demos and the manual incident: $rows"
     }
     set hash [step "openssl dgst -sha256 /data/iris-state/spool/$id/trace.kev"]
     if {[string first $sha $hash] < 0} {error "trace checksum changed on restart"}
     shutdown
 
     boot --snapshot
-    step {irisctl incidents list --json | grep -F '"rows":[]'}
+    step {grep -F 'incident-Demo01: {"imported":true}' /tmp/iris-seed.log && grep -F 'incident-Demo02: {"imported":true}' /tmp/iris-seed.log}
+    set rows [step {irisctl incidents list --json}]
+    if {[regexp -all {"id":"incident-} $rows] != 2 || [string first $id $rows] >= 0} {
+        error "snapshot should contain only both demos: $rows"
+    }
     shutdown
 } reason]} {
     if {[info exists spawn_id]} { catch {close}; catch {wait -nowait} }
@@ -76,4 +137,4 @@ if {[catch {
     exit 1
 }
 file delete -force $test_dir
-puts "PASS: automatic dashboard, manual capture, persistent restart, clean snapshot"
+puts "PASS: seeded dashboard, manual capture, idempotent restart, seeded snapshot"

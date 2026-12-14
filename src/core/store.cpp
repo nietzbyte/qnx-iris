@@ -124,13 +124,14 @@ constexpr const char *schema = R"sql(
    ts_ns INTEGER, cpu INTEGER NOT NULL, type TEXT NOT NULL, state TEXT, pid INTEGER, tid INTEGER,
    process_instance INTEGER, thread_instance INTEGER, native_key INTEGER, correlation TEXT,
    native_header INTEGER NOT NULL, low_cycles INTEGER NOT NULL,
-   peer_pid INTEGER, native_scope TEXT, PRIMARY KEY(incident,record_index));
+   peer_pid INTEGER, native_scope TEXT, task_id INTEGER, job_id INTEGER, relative_deadline_ns INTEGER,
+   PRIMARY KEY(incident,record_index));
  CREATE INDEX events_by_time ON events(incident,ts_ns,record_index);
  CREATE TABLE evidence(incident TEXT NOT NULL, source INTEGER NOT NULL, endpoint INTEGER, kind TEXT NOT NULL,
    value TEXT NOT NULL, algorithm_version INTEGER NOT NULL,
    FOREIGN KEY(incident,source) REFERENCES events(incident,record_index),
    FOREIGN KEY(incident,endpoint) REFERENCES events(incident,record_index));
- PRAGMA user_version=2;
+ PRAGMA user_version=3;
 )sql";
 } // namespace
 
@@ -148,13 +149,15 @@ Store::Store(const fs::path &path) : impl(new Impl(path)) {
         auto schema_version = version.number(0);
         if (schema_version == 0)
             db.exec(schema);
-        else if (schema_version == 1) {
-            // v2 adds nullable COMM peer/scope columns; existing rows keep
-            // NULL, which reads as "not recorded" rather than a guess.
-            db.exec("ALTER TABLE events ADD COLUMN peer_pid INTEGER;"
-                    "ALTER TABLE events ADD COLUMN native_scope TEXT;"
-                    "PRAGMA user_version=2;");
-        } else if (schema_version != 2)
+        else if (schema_version == 1 || schema_version == 2) {
+            if (schema_version == 1)
+                db.exec("ALTER TABLE events ADD COLUMN peer_pid INTEGER;"
+                        "ALTER TABLE events ADD COLUMN native_scope TEXT;");
+            db.exec("ALTER TABLE events ADD COLUMN task_id INTEGER;"
+                    "ALTER TABLE events ADD COLUMN job_id INTEGER;"
+                    "ALTER TABLE events ADD COLUMN relative_deadline_ns INTEGER;"
+                    "PRAGMA user_version=3;");
+        } else if (schema_version != 3)
             throw std::runtime_error("unsupported database version");
         db.exec("CREATE INDEX IF NOT EXISTS evidence_by_source ON evidence(incident,source,kind); COMMIT");
     } catch (...) {
@@ -187,14 +190,18 @@ bool Store::import(const fs::path &directory, Decoder decode) {
         auto events = parse_verified(raw, decode);
         if (events.empty()) throw std::runtime_error("trace contains no supported records");
         auto timeline = reconstruct(events);
-        Statement incident(db, "INSERT INTO incidents VALUES(?,?,?,?,1,1)");
+        Statement incident(db, "INSERT INTO incidents(id,sha256,manifest,artifact_path,parser_version,revision) "
+                               "VALUES(?,?,?,?,2,1)");
         incident.bind(1, id);
         incident.bind(2, sha);
         incident.bind(3, manifest);
         incident.bind(4, fs::absolute(directory / "trace.kev").string());
         incident.insert();
         Statement insert(db,
-                         "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                         "INSERT INTO events(incident,record_index,ts_ns,cpu,type,state,pid,tid,"
+                         "process_instance,thread_instance,native_key,correlation,native_header,low_cycles,"
+                         "peer_pid,native_scope,task_id,job_id,relative_deadline_ns) "
+                         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         for (size_t i = 0; i < events.size(); ++i) {
             auto &e = events[i];
             insert.bind(1, id);
@@ -213,6 +220,9 @@ bool Store::import(const fs::path &directory, Decoder decode) {
             insert.bind(14, e.low_cycles);
             insert.bind(15, e.peer);
             insert.bind(16, e.native_scope);
+            insert.bind(17, e.task_id);
+            insert.bind(18, e.job_id);
+            insert.bind(19, e.relative_deadline_ns);
             insert.insert();
         }
         Statement derived(db, "INSERT INTO evidence VALUES(?,?,?,?,?,1)");
@@ -245,7 +255,8 @@ void Store::write_events(const std::string &id, std::ostream &out) {
         'thread_instance_id',incident||':t:'||thread_instance,'type',type,
         'correlation_id',nullif(correlation,''),
         'payload',json_object('state',nullif(state,''),'native_key',native_key,
-          'native_scope',nullif(native_scope,''),'peer_pid',peer_pid),
+          'native_scope',nullif(native_scope,''),'peer_pid',peer_pid,'task_id',task_id,'job_id',job_id,
+          'relative_deadline_ns',CAST(relative_deadline_ns AS TEXT)),
         'source',json_object('artifact_id',sha256,'record_index',record_index,
           'parser_version',parser_version,'native_header',native_header,'low_cycles',low_cycles),
         'quality',CASE WHEN type='TRACE_GAP' THEN 'gap' WHEN ts_ns IS NULL THEN 'uncalibrated'

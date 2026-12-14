@@ -1,6 +1,8 @@
 # Progres pengembangan IRIS
 
-**Snapshot 29 November 2026; update 1 Desember 2026.** Recorder, core, daemon, TUI, dan CLI telah diuji pada guest QNX 8.0.0 x86_64. Golden test dan benchmark TUI pada VM referensi lulus. Gerbang MVP dicentang pada checklist; bukti IPC native terbaru dicatat pada bagian rekonstruksi IPC di bawah.
+**Update 2 Desember 2026.** Gerbang MVP lulus. Deteksi deadline berbasis marker, RCA offline, dan ekspor laporan deterministik telah diuji pada host dan guest QNX. Scenario replay masih terbuka.
+
+**Hackathon handoff, December 11, 2026.** The [English judge quickstart](runbooks/judge-quickstart.md) was exercised from the working tree in a licensed Linux x86_64 SDP environment. The documented manual build produced a fresh guest image with SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-5FgR4k`). The launcher and IPC recovery tests passed against that image; the deadline-marker and offline-report test passed on the separately prepared, equivalent verified lab image. Local logs: `build/qnx-validation/judge-{build,launcher,tui-ipc,deadlines}.log`. Publication of the complete judged revision and a public demo video are still open; see the [submission checklist](HACKATHON.md#before-submitting).
 
 | Bukti yang tersedia | Yang dapat disimpulkan |
 |---|---|
@@ -8,6 +10,18 @@
 | [tests/smoke/platform.c](../tests/smoke/platform.c) | Probe membaca OS, release, dan arsitektur melalui uname(). Kegagalan syscall menghasilkan exit code 1. |
 | [main-arm64](../lab/qnx/prebuilt/main-arm64) dan [main-x86](../lab/qnx/prebuilt/main-x86) | Inspeksi dengan file mengidentifikasi ELF 64-bit AArch64 dan x86-64 dengan interpreter /usr/lib/ldqnx-64.so.2. String compiler di main-x86 menyebut GCC 12.2.0 dan QNX8.0.0 build 1008. Kedua biner lama disimpan sebagai referensi. Pengujian guest menggunakan probe hasil build baru. |
 | [README](../README.md), [PRD](PRD.md), [arsitektur](ARCHITECTURE.md), [checklist](TASKS.md), [instruksi agen](../AGENTS.md), dan [contoh environment](../.env.example) | Dokumentasi kerja telah diturunkan dari spesifikasi. |
+
+## Deteksi deadline per job
+
+- Pada macOS arm64, `cmake --build build/phase-ui-host -j 4` berhasil dan `ctest --test-dir build/phase-ui-host --output-on-failure` lulus 5/5. [Uji core](../tests/analysis/core.cpp) mencakup batas deadline tepat, lateness, open violation, gap, timestamp hilang, overflow, dan marker duplikat. [Integrasi klien](../tests/client/integration.py) memeriksa pembacaan v1/v2 dan temuan v3 lewat `irisctl`.
+- Pada QNX 8.0.0 x86_64 (SDP `8.0.0.00141T202311271501L`, GCC 12.2.0 build 1008, QEMU TCG satu vCPU), [smoke test](../lab/qnx/test-deadlines.exp) merekam dan mengimpor `incident-MhB8Wt`, SHA-256 `da2b14c17a47ec37119a4762a6798f54134baaf8712da6c1e514de3d4b4a4ca0`. Untuk task 42, job 1 (record 5183–5184) selesai dalam 60.036 ns dengan budget 5 detik: `on_time`. Job 2 (5185–5240) selesai dalam 22.531.519 ns dengan budget 1 ms: `late`, selisih 21.531.519 ns. Empat marker tidak valid tetap `USER_MARKER` tanpa temuan. Guest shutdown normal.
+- [Cara mengulang dan membaca hasil](runbooks/deadlines.md). Capture guest membuktikan dua job selesai, bukan open violation pada target, trigger otomatis, atau jitter hardware.
+
+## RCA offline dan laporan
+
+- macOS arm64: `cmake --build build/phase-ui-host -j 4` berhasil dan `ctest --test-dir build/phase-ui-host --output-on-failure` lulus 5/5. [Integrasi klien](../tests/client/integration.py) memeriksa hasil aturan, referensi bukti, timestamp di atas 2^53, batas sampel, dan output identik saat ekspor diulang pada kedua format.
+- QNX 8.0.0 x86_64, SDP 8.0/GCC 12.2.0, QEMU TCG satu vCPU: [smoke test](../lab/qnx/test-deadlines.exp) lulus pada image `guest-H5SCyb`. Capture `incident-W6lKJD` menghasilkan temuan `deadline_violation` dengan bukti record 4972 dan 5007, serta lateness 22.255.325 ns. Hash masing-masing format sama antara laporan dari database dan laporan dari bundle offline. Log lokal: `opencode/qnx-deadlines.kSQkeV/run.hAGqDe/serial.log` di direktori temporer sesi.
+- [Cara pakai, kontrak, dan batas aturan](runbooks/reports.md). READY panjang atau IPC lambat adalah petunjuk investigasi, bukan diagnosis starvation, deadlock, atau priority inversion. Replay dan AI tidak dipakai.
 
 ## Verifikasi TUI dan CLI
 
@@ -27,8 +41,14 @@
 | Satu juta event sintetis | Pada Apple M2 arm64, p95 CLI offline per proses: timeline awal 5,97 ms; viewport pada 90% trace tanpa cursor 113,89 ms, dengan cursor 5,68 ms; IPC pada jendela yang sama 5,82 ms. Ulangi dengan `python3 tests/client/benchmark.py build/phase-ui-host/irisctl`. Angka ini bukan latensi input atau render TUI. |
 | Golden grid dan performa TUI | CTest macOS lulus 5/5, termasuk golden grid 120x30. Pada guest QNX 8.0.0 x86_64, native IPC dan satu juta event sintetis: render p95 19,24 ms, input p95 45,41 ms, idle 0,24% dari satu vCPU. Semua memenuhi budget VM referensi. [Metode, batasan, dan bukti](runbooks/tui-benchmark.md). |
 | Launcher lab | Smoke test QNX 8.0.0 x86_64 membuka dashboard otomatis tanpa recorder, merekam insiden manual, dan memeriksa ID serta SHA-256 yang sama setelah reboot dari disk persisten. Boot snapshot tidak melihat capture sebelumnya. Bukti: `build/qnx-validation/launcher-smoke-final.log`. [Panduan launcher](runbooks/qnx-launcher.md). |
+| Seeder launcher | 11 Desember 2026: cross-build langsung QNX SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-yDLr0B`). Smoke test QNX x86_64 memverifikasi `incident-Demo01` tampil di dashboard dan event bisa di-query, boot ulang tidak menduplikasi demo dan mempertahankan checksum capture manual, serta snapshot hanya menampilkan demo. Bukti: `build/qnx-validation/launcher-seed.log`. Image lab lama perlu disiapkan ulang di direktori terpisah untuk memakai seeder. |
+| Ringkasan rekonstruksi | 11 Desember 2026: CTest macOS arm64 5/5; PTY menguji narasi crash, UTC perangkat, offset SAT presisi, dan akses bukti mentah. Cross-build QNX SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-4BPnja`) dan smoke test launcher QNX x86_64 (`build/qnx-validation/launcher-reconstruction.log`) memverifikasi narasi demo lewat IPC native dan timestamp pemicu pada capture manual. Jam SAT belum diselaraskan dengan jam perangkat. |
+| Demo deadline | 11 Desember 2026: trace `incident-Demo02` berasal dari workload terkontrol pada QNX 8.0.0 x86_64/QEMU. Job 1 tepat waktu; job 2 terlambat 21.695.347 ns (record 4332 dan 4367). CTest macOS 5/5 pada rerun; smoke test QNX (`build/qnx-validation/launcher-demos.log`, build SDP 8.0/GCC 12.2.0 `build/qnx-validation/build-XSHPlu`) memverifikasi narasi demo dan dua seed tanpa duplikasi setelah reboot. Demo ini bukan scenario replay. |
+| Activity Timeline | 11 Desember 2026: CTest macOS arm64 5/5, termasuk golden grid 120x30, layout ringkas, dan perbedaan gap `!` vs waktu tidak diketahui `?`. Cross-build SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-cL0dsl`) dan smoke test QNX x86_64 `TERM=qansi` memverifikasi layout lebar, penggaris, legenda dan inspector, serta pemulihan terminal (`build/qnx-validation/launcher-timeline-refresh.log`). Budget performa belum diukur ulang. |
+| Navigasi bukti | 11 Desember 2026: CTest macOS arm64 5/5, termasuk membuka manifest, membuka record di luar halaman pertama, dan kembali ke tautan ringkasan yang sama. Cross-build SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-fJhmZc`), smoke test QNX x86_64 `TERM=qansi` lulus dan membuka `incident-Demo02:4332` langsung dari ringkasan (`build/qnx-validation/launcher-investigate.log`). Harness dapat mengulang query bila IPC timeout di emulator. |
+| Backup dan recovery | 11 Desember 2026: CTest macOS arm64 5/5 pada rerun; satu percobaan paralel dengan build sempat gagal pada shutdown recorder lifecycle. Uji backup macOS membuktikan transaksi WAL yang sudah commit masuk backup dan transaksi yang belum commit tidak ikut. Cross-build SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-vNrnLV`); QNX x86_64 memulihkan backup dan membandingkan JSON insiden dengan IPC live (`build/qnx-validation/launcher-verified.log`). Core host dan QNX menjalankan regresi 31 capture/7.936 event dengan pembaca aktif dan tiga penghentian writer. Uji QNX TUI timeout, disconnect, dan recovery lulus (`build/qnx-validation/tui-ipc-verified.log`). Belum mengukur throughput berkelanjutan atau ketahanan listrik padam. |
 
-Pengujian UI saat disconnect/timeout native masih terbuka; timeout dan disconnect bagi CLI native sudah diuji. Timeline tidak mengisi interval yang tidak tercakup oleh halaman aktif. Bundle berupa direktori capture tersegel; export archive, trigger CLI, dan report belum tersedia.
+Pengujian UI saat disconnect/timeout native masih terbuka; timeout dan disconnect bagi CLI native sudah diuji. Timeline tidak mengisi interval yang tidak tercakup oleh halaman aktif. Bundle berupa direktori capture tersegel; ekspor arsip dan trigger via CLI belum tersedia.
 
 ## Verifikasi core dan daemon
 

@@ -97,6 +97,8 @@
         "IPC_ERROR",
         "IPC_PULSE",
         "THREAD_NAME",
+        "TASK_RELEASE",
+        "TASK_COMPLETE",
         "USER_MARKER"
       ]
     },
@@ -147,6 +149,19 @@
           ],
           "minimum": 0,
           "description": "Peer pid carried by native COMM events. Top-level pid/tid always identify the event owner."
+        },
+        "task_id": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "job_id": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "relative_deadline_ns": {
+          "type": ["string", "null"],
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "Relative deadline from the task marker, in decimal nanoseconds."
         }
       }
     },
@@ -169,7 +184,8 @@
           "minimum": 0
         },
         "parser_version": {
-          "const": 1
+          "enum": [1, 2],
+          "description": "Decoder profile used for the record ordinal. Profile 2 includes task markers."
         },
         "native_header": {
           "type": "integer",

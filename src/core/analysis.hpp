@@ -23,6 +23,7 @@ struct Event {
     Maybe pid, tid, native_key, peer;
     std::string correlation, native_scope;
     unsigned header = 0, low_cycles = 0;
+    Maybe task_id, job_id, relative_deadline_ns;
 };
 using Events = std::vector<Event>;
 using Decoder = Events (*)(const fs::path &);

@@ -20,6 +20,33 @@ struct Thread {
     const Event *state = nullptr;
 };
 
+struct Job {
+    const Event *release = nullptr, *complete = nullptr;
+    size_t release_segment = 0, complete_segment = 0;
+    bool duplicate = false;
+};
+
+Derived deadline(const Job &job, const Event *horizon) {
+    auto *r = job.release, *c = job.complete;
+    Maybe absolute, lateness, endpoint;
+    std::string status = "indeterminate";
+    if (r && r->ns && *r->ns >= 0 && r->relative_deadline_ns && *r->relative_deadline_ns > 0 &&
+        *r->ns <= std::numeric_limits<Number>::max() - *r->relative_deadline_ns && !job.duplicate) {
+        absolute = *r->ns + *r->relative_deadline_ns;
+        if (c && job.release_segment == job.complete_segment && c->ns >= r->ns) {
+            endpoint = c->index;
+            lateness = std::max<Number>(0, *c->ns - *absolute);
+            status = *lateness ? "late" : "on_time";
+        } else if (!c && horizon && horizon->ns > absolute) {
+            endpoint = horizon->index;
+            status = "open_violation";
+        }
+    }
+    auto number = [](Maybe v) { return v ? std::to_string(*v) : "null"; };
+    return {(r ? r : c)->index, endpoint, "deadline", "{\"status\":\"" + status +
+            "\",\"absolute_deadline_ns\":" + number(absolute) + ",\"lateness_ns\":" + number(lateness) + "}"};
+}
+
 void segment(Events &events, std::vector<size_t> &order, Timeline &result) {
     std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
         return std::tie(events[a].ns, events[a].index) < std::tie(events[b].ns, events[b].index);
@@ -134,18 +161,36 @@ Timeline reconstruct(Events &events) {
     Timeline result;
     result.instances.resize(events.size());
     std::vector<size_t> order;
+    std::map<std::pair<Number, Number>, Job> jobs;
+    std::vector<const Event *> horizons{nullptr}; // last calibrated observation in each continuous segment
     // Split at source gaps before sorting. Late callbacks can reorder observations
     // within a continuous segment, never bridge missing evidence.
     for (size_t i = 0; i < events.size(); ++i) {
         const auto &e = events[i];
         if (e.type == "BUFFER" || e.type == "BUFFER_END" || e.type == "CLOCK") continue;
+        if (e.task_id && e.job_id && (e.type == "TASK_RELEASE" || e.type == "TASK_COMPLETE")) {
+            auto &job = jobs[{*e.task_id, *e.job_id}];
+            bool release = e.type == "TASK_RELEASE";
+            auto &marker = release ? job.release : job.complete;
+            if (marker) job.duplicate = true;
+            else {
+                marker = &e;
+                (release ? job.release_segment : job.complete_segment) = horizons.size() - 1;
+            }
+        }
         if (e.type == "TRACE_GAP" || !e.ns) {
             segment(events, order, result);
             result.findings.push_back({e.index, {}, "coverage", "UNKNOWN"});
-        } else
+            horizons.push_back(nullptr);
+        } else {
             order.push_back(i);
+            auto &last = horizons.back();
+            if (!last || e.ns > last->ns) last = &e;
+        }
     }
     segment(events, order, result);
+    for (const auto &entry : jobs)
+        result.findings.push_back(deadline(entry.second, horizons[entry.second.release_segment]));
     return result;
 }
 } // namespace iris::analysis

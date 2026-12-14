@@ -200,6 +200,8 @@ int record(const Options& o) {
                 if (state == State::Armed) {
                     state = State::Triggered;
                     capture.triggered_ns = now_ns();
+                    capture.trigger_unix_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
                     deadline = now + std::chrono::seconds(o.post_seconds);
                     std::cout << "state=Triggered manual=" << manual << " crash=" << crash << std::endl;
                 }

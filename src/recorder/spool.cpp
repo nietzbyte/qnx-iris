@@ -124,6 +124,7 @@ void seal(const Capture& c) {
                  << ",\"wait_status\":" << c.wait_status
                  << ",\"signal\":" << WTERMSIG(c.wait_status) << '}';
     else manifest << "null";
+    if (c.trigger_unix_seconds > 0) manifest << ",\n  \"trigger_unix_seconds\":" << c.trigger_unix_seconds;
     manifest << "\n}\n";
     manifest.close();
     fs::rename(temp, c.stage / "manifest.json");

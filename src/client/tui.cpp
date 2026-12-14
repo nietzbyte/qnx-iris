@@ -77,8 +77,8 @@ public:
 volatile std::sig_atomic_t stopped = 0;
 void stop(int) { stopped = 1; }
 
-enum class Tone { normal, accent, good, warning, selection, quiet, run, ready, blocked, exit, panel };
-bool palette = false, block_palette = false;
+enum class Tone { normal, accent, good, warning, selection, quiet, run, ready, blocked, exit, panel, gap };
+bool palette = false, block_palette = false, gap_palette = false;
 
 class Terminal {
 public:
@@ -96,6 +96,7 @@ public:
             block_palette = palette && COLOR_PAIRS >= 10 && init_pair(5, COLOR_BLACK, COLOR_GREEN) == OK &&
                 init_pair(6, COLOR_WHITE, COLOR_BLUE) == OK && init_pair(7, COLOR_BLACK, COLOR_YELLOW) == OK &&
                 init_pair(8, COLOR_WHITE, COLOR_RED) == OK && init_pair(9, COLOR_WHITE, COLOR_BLUE) == OK;
+            gap_palette = palette && COLOR_PAIRS >= 11 && init_pair(10, COLOR_MAGENTA, bg) == OK;
         }
     }
     ~Terminal() { endwin(); }
@@ -208,7 +209,7 @@ public:
     }
 };
 
-enum class Screen { overview, incidents, timeline, messages };
+enum class Screen { overview, incidents, timeline, messages, reconstruction, source };
 struct Range { Ns first, last; };
 struct Cursor {
     std::string id;
@@ -227,10 +228,17 @@ struct Job {
     bool raw = false;
 };
 
+struct StoryLine {
+    std::string text, reference;
+    StoryLine(const char *line) : text(line) {}
+    StoryLine(std::string line, std::string ref = {}) : text(std::move(line)), reference(std::move(ref)) {}
+};
+
 struct View {
     std::uint64_t generation = 0;
     Object summary;
     std::vector<Object> rows;
+    std::vector<StoryLine> story;
     Cursor cursor, next;
     std::vector<Cursor> back;
     std::optional<Range> extent;
@@ -241,6 +249,123 @@ constexpr std::size_t history_limit = 64;
 void remember(std::vector<Cursor> &history, const Cursor &cursor) {
     if (history.size() == history_limit) history.erase(history.begin());
     history.push_back(cursor);
+}
+
+std::optional<Ns> timestamp(const Object &object, std::string_view key) {
+    auto raw = text(object, key);
+    if (raw.empty()) return std::nullopt;
+    Ns value;
+    auto end = raw.data() + raw.size();
+    auto parsed = std::from_chars(raw.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? std::optional<Ns>{value} : std::nullopt;
+}
+
+std::vector<StoryLine> explain(Json &json, const std::string &body) {
+    auto summary = json.object(body), capture = json.object(body, "$.capture");
+    auto first = timestamp(capture, "first_sat_ns");
+    const auto when = [&](const Object &event, const char *key) {
+        auto ts = timestamp(event, key);
+        return ts && first ? relative_time(static_cast<Wide>(*ts) - *first) : std::string("Time unknown");
+    };
+    const auto duration = [](const Object &event, const char *key) {
+        auto ns = timestamp(event, key);
+        return ns && *ns >= 0 ? relative_time(*ns).substr(1) : std::string("unknown");
+    };
+    std::vector<StoryLine> lines{"#01  What happened"};
+    const auto refs = [&](const Object &finding) { return json.object(label(finding, "evidence_ids")); };
+    auto findings = json.read(body, "$.findings", true);
+    auto crash = std::find_if(findings.begin(), findings.end(), [](const Object &f) {
+        return text(f, "rule") == "abnormal_exit";
+    });
+    const bool demo = text(summary, "demo") == "1";
+    const bool deadline_demo = demo && text(summary, "demo_scenario") == "deadline_miss";
+    auto late = std::find_if(findings.begin(), findings.end(), [&](const Object &f) {
+        return deadline_demo && text(f, "rule") == "deadline_violation" &&
+            text(json.object(label(f, "details")), "status") == "late";
+    });
+    if (deadline_demo) {
+        lines.emplace_back("Demo recording: Missed deadline (controlled lab test).");
+        if (late != findings.end()) {
+            auto details = json.object(label(*late, "details"));
+            auto links = refs(*late);
+            lines.push_back("A job finished " + duration(details, "lateness_ns") + " after its deadline.");
+            lines.emplace_back(when(*late, "first_evidence_ns") + "  The job was released.",
+                               std::string(text(links, "0")));
+            lines.push_back(when(details, "absolute_deadline_ns") + "  The deadline passed.");
+            lines.emplace_back(when(details, "completion_ns") + "  The job finished.",
+                               std::string(text(links, "1")));
+        } else lines.emplace_back("This analysis did not find a completed job that missed its deadline.");
+        lines.emplace_back("Known test setup: the program deliberately waited 20 ms.");
+    } else if (demo) lines.emplace_back("Demo recording. It shows how to read a trace, not a crash from this session.");
+    else if (crash != findings.end()) {
+        auto details = json.object(label(*crash, "details"));
+        lines.emplace_back("A monitored process stopped unexpectedly (process " + label(details, "pid") +
+                           ", signal " + label(details, "signal") + ").", std::string(text(refs(*crash), "0")));
+    } else if (text(capture, "trigger") == "manual")
+        lines.emplace_back("Someone started this capture manually. That alone does not indicate a failure.");
+    else lines.emplace_back("The recording does not say why it was captured.");
+
+    auto utc = text(summary, "trigger_utc");
+    if (!demo && !utc.empty()) lines.emplace_back("Recorder trigger: " + std::string(utc) + " UTC (device clock).");
+    else lines.emplace_back("No wall-clock time was recorded for this capture.");
+    if (auto last = timestamp(capture, "last_sat_ns"); first && last && *last >= *first)
+        lines.emplace_back("Recorded span: " + relative_time(static_cast<Wide>(*last) - *first).substr(1) +
+                           ". Event times start at +0ns.");
+    else lines.emplace_back("This recording has no usable timing reference.");
+    if (auto gaps = number(capture, "trace_gaps"); gaps && *gaps > 0)
+        lines.emplace_back("Some activity was not recorded (" + std::to_string(*gaps) + " trace gaps).");
+
+    lines.emplace_back("#02  Why it happened");
+    if (deadline_demo) lines.emplace_back("The trace measures the miss; the intentional wait is known from the test code.");
+    else lines.emplace_back("Root cause not established by this recording.");
+    if (crash != findings.end()) {
+        lines.emplace_back("The signal tells us how the process stopped, not who or what sent it.");
+        lines.emplace_back("Next step: check application and supervisor logs around the trigger.");
+    } else lines.emplace_back("The timeline shows what was recorded, not proof that one event caused another.");
+
+    lines.emplace_back("#03  Sequence of events");
+    auto timeline = json.read(body, "$.timeline", true);
+    for (const auto &event : timeline) {
+        auto type = text(event, "type");
+        std::string description;
+        const auto pid = text(event, "pid");
+        const auto process = pid.empty() ? std::string("A process") : "Process " + std::string(pid);
+        if (type == "PROCESS_CREATE") description = process + " started.";
+        if (type == "PROCESS_EXIT") description = process + " exited (reason not recorded here).";
+        if (type == "TRACE_GAP") description = "Part of the activity was not recorded.";
+        if (type == "TASK_RELEASE") description = "A job was released and could start running.";
+        if (type == "TASK_COMPLETE") description = "A job finished.";
+        if (!description.empty()) lines.emplace_back(when(event, "ts_ns") + "  " + description,
+                                                     std::string(text(event, "event_id")));
+    }
+    if (timeline.empty()) lines.emplace_back("No process starts or exits, job markers, or gaps were selected.");
+
+    lines.emplace_back("#04  What to investigate");
+    auto counts = json.object(body, "$.finding_counts");
+    for (const auto &finding : findings) {
+        auto rule = text(finding, "rule");
+        auto details = json.object(label(finding, "details"));
+        std::string clue;
+        if (rule == "deadline_violation") {
+            if (text(details, "status") == "late") clue = "Observed: a job finished " + duration(details, "lateness_ns") + " after its deadline.";
+            else clue = "Observed: a job passed its deadline without a recorded finish by then.";
+        } else if (rule == "deadline_indeterminate") clue = "Unknown: there is not enough evidence to tell whether a job met its deadline.";
+        else if (rule == "ready_delay") clue = "Clue: work waited " + duration(details, "duration_ns") + " to run. Check processor load and priorities.";
+        else if (rule == "ipc_delay") clue = "Clue: a request took " + duration(details, "duration_ns") + " to get a reply. Check both programs.";
+        else if (rule == "recorder_drop") clue = "Observed: the recorder reported lost data. Check capture settings.";
+        if (clue.empty()) continue;
+        auto time = timestamp(finding, "first_evidence_ns");
+        lines.push_back((time ? when(finding, "first_evidence_ns") + " (first evidence)  " : "") + clue);
+        for (const auto &ref : refs(finding)) lines.emplace_back("Source " + ref.second.text, ref.second.text);
+    }
+    if (findings.empty()) lines.emplace_back("No warning matched. That does not prove the system was healthy.");
+    for (const auto &count : counts) {
+        if (count.second.number && *count.second.number > 2 && count.first != "trace_gap") {
+            lines.emplace_back("Only the first two examples per finding type are shown.");
+            break;
+        }
+    }
+    return lines;
 }
 
 class Worker {
@@ -287,6 +412,26 @@ class Worker {
         auto &r = job.request;
         if (job.screen == Screen::overview) {
             view.summary = json.object(client.query(ipc::get_health));
+            if (number(view.summary, "incidents") == 1) {
+                Request one;
+                one.limit = 1;
+                auto rows = json.read(client.query(ipc::list_incidents, one), "$.rows", true);
+                if (!rows.empty()) view.summary["only_incident"] = {label(rows.front(), "id"), {}};
+            }
+            return;
+        }
+        if (job.screen == Screen::reconstruction) {
+            view.story = explain(json, client.query(ipc::get_reconstruction, r));
+            return;
+        }
+        if (job.screen == Screen::source) {
+            if (!r.record_index) view.summary = json.object(client.query(ipc::get_incident, r));
+            else {
+                auto rows = json.read(client.query(ipc::get_events, r), "$.rows", true);
+                if (rows.size() != 1 || number(rows.front(), "record_index") != r.record_index)
+                    throw std::runtime_error("Source record not available");
+                view.summary = std::move(rows.front());
+            }
             return;
         }
         if (!r.incident.empty() && !job.extent) {
@@ -386,23 +531,25 @@ char state_mark(const Object &row) {
 struct Cell {
     char mark = '?';
     std::string owner;
-    bool gap = false;
+    bool uncertain = false, gap = false;
     void add(char m, const std::string &id) {
-        if (m == '?') gap = true;
+        if (m == '?') uncertain = true;
         else if (mark == '?') { mark = m; owner = id; }
         else if (mark != m || owner != id) mark = '*';
     }
+    char symbol() const { return gap ? '!' : uncertain ? '?' : mark; }
 };
 
 using Lanes = std::map<std::string, std::vector<Cell>>;
 void raster(const View &view, Range range, int width, bool filtered, Lanes &cpu, Lanes &thread) {
-    std::vector<bool> gap(width, false);
+    std::vector<bool> gap(width, false), uncertain(width, false);
     for (const auto &row : view.rows) {
         auto ts = number(row, "ts_ns"), end = number(row, "end_ns");
         auto type = text(row, "type"), quality = text(row, "quality");
         bool missing = type == "TRACE_GAP" || type == "coverage" || quality == "gap" || quality == "uncalibrated";
         if (!ts) {
-            if (missing) std::fill(gap.begin(), gap.end(), true);
+            // Without a timestamp, the missing records cannot be placed on the ruler.
+            if (missing) std::fill(uncertain.begin(), uncertain.end(), true);
             continue;
         }
         auto finish = end && *end > *ts && (!filtered || missing) ? *end - 1 : *ts;
@@ -410,7 +557,8 @@ void raster(const View &view, Range range, int width, bool filtered, Lanes &cpu,
         int a = column(std::max(*ts, range.first), range, width);
         int b = column(std::min(finish, range.last), range, width);
         if (missing) {
-            std::fill(gap.begin() + a, gap.begin() + b + 1, true);
+            auto &cells = type == "TRACE_GAP" || quality == "gap" ? gap : uncertain;
+            std::fill(cells.begin() + a, cells.begin() + b + 1, true);
             continue;
         }
         auto mark = state_mark(row);
@@ -432,13 +580,16 @@ void raster(const View &view, Range range, int width, bool filtered, Lanes &cpu,
     if (view.cursor.ts && !view.rows.empty()) {
         auto ts = number(view.rows.front(), "ts_ns");
         if (ts && *ts >= range.first)
-            std::fill(gap.begin(), gap.begin() + column(std::min(*ts, range.last), range, width) + 1, true);
+            std::fill(uncertain.begin(), uncertain.begin() + column(std::min(*ts, range.last), range, width) + 1, true);
     }
     if (view.next.ts && *view.next.ts <= range.last)
-        std::fill(gap.begin() + column(std::max(*view.next.ts, range.first), range, width), gap.end(), true);
+        std::fill(uncertain.begin() + column(std::max(*view.next.ts, range.first), range, width), uncertain.end(), true);
     for (auto lanes : {&cpu, &thread})
         for (auto &lane : *lanes)
-            for (int c = 0; c < width; ++c) lane.second[c].gap |= gap[c];
+            for (int c = 0; c < width; ++c) {
+                lane.second[c].gap |= gap[c];
+                lane.second[c].uncertain |= uncertain[c];
+            }
 }
 
 class App {
@@ -455,14 +606,19 @@ class App {
     int height = 0, width = 0;
     bool busy = false, detail = false, evidence = false, help = false, raw = false;
     bool playing = false, select_last = false, dirty = true, full_timeline = false;
-    Screen browse_for = Screen::timeline;
+    Screen browse_for = Screen::reconstruction;
     char prompt = 0;
     std::string input, filter_text, search, notice, error;
     std::optional<Ns> anchor;
     std::string anchor_id;
+    std::size_t story_focus = std::string::npos;
+    int story_offset = 0;
+    std::optional<Ns> source_record;
     Clock::time_point next_step{}, refresh{};
 
     bool events() const { return screen == Screen::timeline || screen == Screen::messages; }
+    bool story() const { return screen == Screen::reconstruction; }
+    static bool enter_key(int ch) { return ch == '\n' || ch == '\r' || ch == KEY_ENTER; }
     const Object *row() const { return view && selected < view->rows.size() ? &view->rows[selected] : nullptr; }
     std::optional<Range> window() const { return zoom ? zoom : extent; }
 
@@ -482,7 +638,8 @@ class App {
     void submit(Cursor cursor = {}, bool tail = false, bool keep = false) {
         job.screen = screen;
         job.request = events() ? predicates : Request{};
-        job.request.incident = events() || detail ? incident : "";
+        job.request.incident = events() || detail || story() || screen == Screen::source ? incident : "";
+        if (screen == Screen::source) job.request.record_index = source_record;
         job.request.limit = 32;
         if (events() && zoom) { job.request.from = zoom->first; job.request.to = zoom->last; }
         job.extent = events() ? extent : std::nullopt;
@@ -504,11 +661,14 @@ class App {
     }
 
     void open(Screen target) {
-        browse_for = target == Screen::messages ? Screen::messages : Screen::timeline;
+        browse_for = target == Screen::messages || target == Screen::timeline ? target : Screen::reconstruction;
         bool choose = (target == Screen::timeline || target == Screen::messages) && incident.empty();
         screen = choose ? Screen::incidents : target;
         reset_page();
         detail = evidence = false;
+        evidence_offset = 0;
+        story_focus = std::string::npos;
+        story_offset = 0;
         notice = choose ? "Choose an incident to continue." : "";
         submit();
     }
@@ -638,10 +798,63 @@ class App {
         if (help) { if (ch == 27) help = false; return; }
         notice.clear();
         if (ch >= '1' && ch <= '4') { open(static_cast<Screen>(ch - '1')); return; }
+        if (ch == 's' && !incident.empty() && !story()) { open(Screen::reconstruction); return; }
         if (ch == 'r') { submit(job.cursor, job.tail, true); return; }
+        if (screen == Screen::source) {
+            if (ch == 27) { screen = Screen::reconstruction; submit(); }
+            if (ch == KEY_UP || ch == KEY_DOWN || ch == KEY_PPAGE || ch == KEY_NPAGE)
+                evidence_offset = std::clamp(evidence_offset + (ch == KEY_UP ? -1 : ch == KEY_DOWN ? 1 :
+                    ch == KEY_PPAGE ? -8 : 8), 0, source_record ? 20 : 16 * 1024);
+            return;
+        }
         if (ch == 27 && evidence) { evidence = false; return; }
-        if (ch == 27 && (detail || events())) { open(Screen::incidents); return; }
+        if (ch == 27 && (detail || events() || story())) { open(Screen::incidents); return; }
         if (ch == 27 && screen == Screen::incidents) { open(Screen::overview); return; }
+        if (story() && ch == 'i') {
+            screen = Screen::incidents;
+            detail = true;
+            evidence_offset = 0;
+            submit();
+            return;
+        }
+        if (story() && (ch == '\t' || ch == 'e')) {
+            if (!view || view->story.empty()) return;
+            const auto size = view->story.size();
+            auto i = story_focus < size ? (story_focus + 1) % size : 0;
+            for (std::size_t checked = 0; checked < size; ++checked, i = (i + 1) % size) {
+                if (!view->story[i].reference.empty()) { story_focus = i; return; }
+            }
+            notice = "No linked evidence in this summary.";
+            return;
+        }
+        if (story() && enter_key(ch)) {
+            if (!view || story_focus >= view->story.size()) { open(Screen::timeline); return; }
+            std::string_view ref = view->story[story_focus].reference;
+            const auto prefix = incident + ':';
+            if (ref.substr(0, prefix.size()) != prefix) { notice = "Invalid evidence reference."; return; }
+            ref.remove_prefix(prefix.size());
+            source_record.reset();
+            if (ref.substr(0, 10) != "manifest#/") {
+                Ns n = 0;
+                auto end = ref.data() + ref.size();
+                auto parsed = std::from_chars(ref.data(), end, n);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0) {
+                    notice = "Invalid evidence reference.";
+                    return;
+                }
+                source_record = n;
+            }
+            screen = Screen::source;
+            evidence_offset = 0;
+            submit();
+            return;
+        }
+        if (story() && (ch == KEY_UP || ch == KEY_PPAGE || ch == KEY_DOWN || ch == KEY_NPAGE || ch == 'j' || ch == 'k')) {
+            const int step = ch == KEY_PPAGE || ch == KEY_NPAGE ? std::max(1, height - 10) : 1;
+            story_focus = std::string::npos;
+            story_offset = std::max(0, story_offset + (ch == KEY_UP || ch == KEY_PPAGE || ch == 'k' ? -step : step));
+            return;
+        }
         if ((ch == '/' && events()) || ch == 'f') {
             prompt = static_cast<char>(ch);
             input = ch == '/' ? filter_text : search;
@@ -649,9 +862,14 @@ class App {
             return;
         }
         if (ch == 'n') { find(true); return; }
-        const bool enter = ch == '\n' || ch == '\r' || ch == KEY_ENTER || ch == '\t';
+        const bool enter = enter_key(ch) || ch == '\t';
         if (enter || ch == 'i') {
-            if (screen == Screen::overview && enter) { open(Screen::incidents); return; }
+            if (screen == Screen::overview && enter) {
+                auto only = view ? text(view->summary, "only_incident") : std::string_view{};
+                if (!only.empty()) { incident = only; extent.reset(); zoom.reset(); open(Screen::reconstruction); }
+                else open(Screen::incidents);
+                return;
+            }
             if (events()) { evidence = !evidence; playing = false; evidence_offset = 0; }
             else if (screen == Screen::incidents && !detail && row()) {
                 auto id = text(*row(), "id");
@@ -706,7 +924,7 @@ class App {
             tone == Tone::warning ? 3 : tone == Tone::selection ? 4 :
             tone == Tone::run ? (block_palette ? 5 : 2) : tone == Tone::ready ? (block_palette ? 6 : 1) :
             tone == Tone::blocked ? (block_palette ? 7 : 3) : tone == Tone::exit ? (block_palette ? 8 : 3) :
-            tone == Tone::panel ? (block_palette ? 9 : 1) : 0;
+            tone == Tone::panel ? (block_palette ? 9 : 1) : tone == Tone::gap ? (gap_palette ? 10 : 3) : 0;
         const auto attrs = tone == Tone::selection && !palette ? A_REVERSE :
             tone == Tone::quiet ? A_DIM : pair ? A_BOLD : A_NORMAL;
         wattrset(stdscr, attrs | (palette ? COLOR_PAIR(pair) : 0));
@@ -716,6 +934,43 @@ class App {
 
     void bar(int y, std::string_view text, Tone tone) const {
         line(y, cell(text, width - 1), tone);
+    }
+
+    void draw_story(int y, int end) {
+        std::vector<std::pair<std::string, Tone>> wrapped;
+        int focused_start = -1, focused_end = -1;
+        const auto columns = static_cast<std::size_t>(width - 3);
+        for (std::size_t i = 0; i < view->story.size(); ++i) {
+            const auto &entry = view->story[i];
+            std::string rendered = entry.text;
+            if (!entry.reference.empty()) rendered += " [" + entry.reference + "]";
+            std::string_view paragraph = rendered;
+            auto tone = Tone::normal;
+            if (!paragraph.empty() && paragraph.front() == '#') {
+                if (!wrapped.empty()) wrapped.emplace_back("", Tone::normal);
+                paragraph.remove_prefix(1);
+                tone = Tone::accent;
+            }
+            if (i == story_focus) { focused_start = static_cast<int>(wrapped.size()); tone = Tone::selection; }
+            else if (!entry.reference.empty()) tone = Tone::accent;
+            while (paragraph.size() > columns) {
+                auto split = paragraph.rfind(' ', columns);
+                if (split == 0 || split == std::string_view::npos) split = columns;
+                wrapped.emplace_back(paragraph.substr(0, split), tone);
+                paragraph.remove_prefix(split + (paragraph[split] == ' ' ? 1 : 0));
+            }
+            wrapped.emplace_back(paragraph, tone);
+            if (i == story_focus) focused_end = static_cast<int>(wrapped.size());
+        }
+        const int visible = end - y;
+        if (focused_start >= 0 && (focused_start < story_offset || focused_end > story_offset + visible))
+            story_offset = focused_end - visible > focused_start ? focused_start :
+                std::clamp(story_offset, focused_end - visible, focused_start);
+        story_offset = std::clamp(story_offset, 0, std::max(0, static_cast<int>(wrapped.size()) - visible));
+        for (auto i = static_cast<std::size_t>(story_offset); i < wrapped.size() && y < end; ++i) {
+            if (wrapped[i].second == Tone::selection) bar(y++, " " + wrapped[i].first, Tone::selection);
+            else line(y++, wrapped[i].first, wrapped[i].second, 1);
+        }
     }
 
     void fields(const Object &obj, int y, int end, bool manifest = false) const {
@@ -743,7 +998,7 @@ class App {
         const int type_width = wide ? 15 : 13, id_width = wide ? 15 : 11;
         const std::string ipc_header = cell("QUALITY", 12) + (latency ? "  " + cell("LATENCY (ns)", 12) : "") +
             (wide ? "  ENDPOINT" : "");
-        if (incidents) line(y++, "  INCIDENT           TRIGGER          REVISION", Tone::accent);
+        if (incidents) line(y++, "  INCIDENT           SCENARIO/TRIGGER REVISION", Tone::accent);
         else line(y++, "  " + cell("SAT TIME (ns)", 19, true) + "  " + cell("EVENT", type_width) + "  " +
             cell("PID/TID", id_width) + "  " + (ipc ? ipc_header : "STATE"), Tone::accent);
         if (y >= end) return;
@@ -753,7 +1008,9 @@ class App {
             const auto &e = view->rows[i];
             std::string s = i == selected ? "> " : "  ";
             if (incidents) {
-                s += cell(label(e, "id"), 17) + "  " + cell(label(e, "trigger"), 15) + "  " + label(e, "revision");
+                s += cell(label(e, "id"), 17) + "  " +
+                    cell(text(e, "scenario").empty() ? label(e, "trigger") : label(e, "scenario"), 15) +
+                    "  " + label(e, "revision");
             } else {
                 s += cell(label(e, "ts_ns"), 19, true) + "  " + cell(label(e, "type"), type_width) + "  " +
                     cell(label(e, "pid") + "/" + label(e, "tid"), id_width) + "  ";
@@ -780,14 +1037,19 @@ class App {
             column(*selected_time, *range, columns) : -1;
         Lanes cpu, threads;
         raster(*view, *range, columns, !filter_text.empty(), cpu, threads);
-        if (dashboard) bar(y++, " SCHEDULING LANES | CPU occupancy / thread state", Tone::panel);
+        if (dashboard) {
+            auto banner = cell(" ACTIVITY TIMELINE  /  CPU + THREADS", width - 1);
+            auto scope = page ? std::string("CURRENT PAGE") : zoom ? "ZOOMED WINDOW" : "FULL CAPTURE";
+            banner.replace(banner.size() - scope.size() - 2, scope.size(), scope);
+            bar(y++, banner, Tone::panel);
+        }
         if (single_time)
             line(y++, "Single timestamp (ns): " + std::to_string(range->first) + " (no duration)");
         else
             line(y++, std::string(page ? "Page window (ns): " : "Window (ns): ") +
                 std::to_string(range->first) + " .. " + std::to_string(range->last));
         if (!single_time && (dashboard || (height >= 24 && width >= 80))) {
-            line(y, "Offset from view start", Tone::quiet);
+            line(y, "Elapsed in view", Tone::quiet);
             const Wide span = static_cast<Wide>(range->last) - range->first;
             const int ticks = columns >= 75 ? 4 : 2;
             std::string marks(columns, '-');
@@ -798,8 +1060,9 @@ class App {
                 line(y, tick, Tone::accent, gutter + pos - shift);
                 marks[pos] = '+';
             }
-            if (dashboard && cursor_col >= 0) marks[cursor_col] = '|';
+            if (cursor_col >= 0) marks[cursor_col] = '|';
             line(++y, marks, Tone::quiet, gutter);
+            if (cursor_col >= 0) line(y, "|", Tone::selection, gutter + cursor_col);
             ++y;
         }
         int skip = std::min(lane_offset, std::max(0, static_cast<int>(cpu.size() + threads.size()) - 1));
@@ -811,28 +1074,41 @@ class App {
                 if (skip > 0) { --skip; continue; }
                 if (count-- <= 0) break;
                 --visible;
-                line(y, ascii(lane.first, gutter - 1));
+                if (dashboard && lanes == &threads) line(y, "Thread " + cell(lane.first, gutter - 8), Tone::quiet);
+                else line(y, cell(lane.first, gutter - 1), Tone::accent);
                 std::string marks;
-                for (const auto &cell : lane.second) marks += cell.gap ? '?' : cell.mark;
+                for (const auto &cell : lane.second) marks += cell.symbol();
                 for (std::size_t from = 0, to; from < marks.size(); from = to) {
                     to = marks.find_first_not_of(marks[from], from);
                     if (to == marks.npos) to = marks.size();
                     const char mark = marks[from];
-                    auto tone = mark == '?' ? Tone::quiet : mark == 'R' ? Tone::run : mark == 'Q' ? Tone::ready :
+                    auto tone = mark == '!' ? Tone::gap : mark == '?' ? Tone::quiet : mark == 'R' ? Tone::run : mark == 'Q' ? Tone::ready :
                         mark == 'B' ? Tone::blocked : mark == 'X' ? Tone::exit : mark == '*' ? Tone::warning : Tone::normal;
                     auto segment = marks.substr(from, to - from);
                     if (block_palette && (tone == Tone::run || tone == Tone::ready || tone == Tone::blocked || tone == Tone::exit))
                         std::fill(segment.begin() + 1, segment.end(), ' ');
                     line(y, segment, tone, gutter + static_cast<int>(from));
                 }
-                if (dashboard && cursor_col >= 0)
+                if (cursor_col >= 0)
                     line(y, std::string_view(marks).substr(cursor_col, 1), Tone::selection, gutter + cursor_col);
                 ++y;
             }
         }
-        if (cursor_col >= 0) line(y, "^", Tone::selection, gutter + cursor_col);
+        if (cursor_col >= 0) {
+            if (dashboard) line(y, "Selected " + relative_time(static_cast<Wide>(*selected_time) - range->first), Tone::accent);
+            line(y, "^", Tone::selection, gutter + cursor_col);
+        }
         ++y;
-        line(y++, "R run  Q ready  B blocked  X exit  . known other  ? unknown  * mixed");
+        if (dashboard) {
+            int x = 0;
+            for (auto chip : {std::pair{" R Running ", Tone::run}, {" Q Ready ", Tone::ready},
+                 {" B Blocked ", Tone::blocked}, {" X Exit ", Tone::exit}, {" ! Trace gap ", Tone::gap},
+                 {" ? Unknown ", Tone::quiet}, {" * Mixed ", Tone::warning}, {" . Other ", Tone::normal}}) {
+                line(y, chip.first, chip.second, x);
+                x += static_cast<int>(std::string_view(chip.first).size()) + 1;
+            }
+        } else line(y, "R Run Q Ready B Blocked X Exit ! Gap ? Unknown * Mixed . Other");
+        ++y;
         return y;
     }
 
@@ -871,9 +1147,12 @@ class App {
             inspector(top, " CPU " + label(*event, "cpu") + "  |  PID/TID " + label(*event, "pid") + "/" + label(*event, "tid"));
             inspector(top + 1, " State: " + label(*event, "state") + "  |  " + quality,
                 quality == "gap" || quality == "uncalibrated" || quality == "UNKNOWN" ? Tone::warning : Tone::normal);
-            inspector(top + 2, " SAT time: " + label(*event, "ts_ns") + " ns");
-            inspector(top + 3, " Source SHA-256: " + label(*event, "sha256").substr(0, 16), Tone::quiet);
-            inspector(top + 4, " Enter for full evidence", Tone::quiet);
+            auto ts = number(*event, "ts_ns");
+            inspector(top + 2, ts && range ? " In view: " + relative_time(static_cast<Wide>(*ts) - range->first) :
+                " In view: unknown", Tone::accent);
+            inspector(top + 3, " SAT time: " + label(*event, "ts_ns") + " ns");
+            inspector(top + 4, " Source SHA-256: " + label(*event, "sha256").substr(0, 16), Tone::quiet);
+            inspector(top + 5, " Enter for full evidence", Tone::quiet);
         }
     }
 
@@ -893,7 +1172,7 @@ class App {
             line(2, std::string(width - 1, '-'), Tone::quiet);
             if (help) {
                 line(3, "Navigation", Tone::accent);
-                line(5, "2: incidents   Enter: inspect selected   i: incident details");
+                line(5, "2: incidents   Enter: read what happened   i: technical details");
                 line(6, "3/4: Enter opens event evidence   Esc: back");
                 line(7, "Arrows or [ ]: seek    PgUp/PgDn: pages    g/G: first/last");
                 line(8, "+/-: zoom    { }: scroll lanes    v: raw/derived timeline");
@@ -901,10 +1180,11 @@ class App {
                 line(10, "/: filter (pid=N tid=N cpu=N type=NAME); empty clears");
                 line(11, "f: find on this page (case-sensitive)    n: next match");
                 line(13, "CPU lanes show occupancy. Thread lanes show state.");
-                line(14, "? means unknown or incomplete; * means mixed.");
+                line(14, "! means trace gap; ? means unknown or incomplete; * means mixed.");
                 line(15, "w: switch between page and full timeline window");
             } else {
-                const char *name = screen == Screen::overview ? "Overview" : screen == Screen::incidents ?
+                const char *name = screen == Screen::source ? (source_record ? "Source event" : "Source manifest") :
+                    story() ? "Incident reconstruction" : screen == Screen::overview ? "Start here" : screen == Screen::incidents ?
                     (detail ? "Incident evidence" : "Incidents") : screen == Screen::messages ? "IPC" :
                     (raw ? "Timeline / raw events" : "Timeline / scheduling");
                 static constexpr int rates[]{1, 2, 4, 8, 10};
@@ -918,15 +1198,23 @@ class App {
                     if (screen == Screen::overview) {
                         auto state = label(view->summary, "state");
                         auto count = number(view->summary, "incidents");
-                        line(5, "ANALYSIS STATUS", Tone::accent);
+                        line(5, "Find out what happened in a recording.", Tone::accent);
                         line(6, "State: " + state, state == "ready" || state == "offline" ? Tone::good : Tone::warning);
                         line(6, "Incidents: " + label(view->summary, "incidents"), Tone::accent, 28);
-                        line(9, "[Enter] Browse incidents", Tone::selection);
+                        bool only = !text(view->summary, "only_incident").empty();
+                        line(9, only ? "[Enter] Read what happened" : "[Enter] Browse incidents", Tone::selection);
                         if (count && *count == 0)
                             line(11, "No captures yet. The list updates after a capture is imported.");
-                        else if (!incident.empty())
-                            line(11, "[3] Resume timeline     [4] Inspect IPC");
-                    } else if (detail) fields(view->summary, 5, end, true);
+                        else {
+                            line(11, "See what happened, when it happened, and what is known.");
+                            line(12, "The technical timeline and evidence are still available.", Tone::quiet);
+                        }
+                    } else if (story()) draw_story(5, end + 1);
+                    else if (screen == Screen::source) {
+                        line(5, source_record ? "Exact record linked from the summary" : "Original capture metadata", Tone::quiet);
+                        fields(view->summary, 7, end, !source_record);
+                    }
+                    else if (detail) fields(view->summary, 5, end, true);
                     else if (evidence && row()) fields(*row(), 5, end);
                     else if (view->rows.empty()) {
                         line(5, screen == Screen::incidents ? "No imported incidents yet." : "No matching rows.");
@@ -954,10 +1242,14 @@ class App {
                     input.substr(input.size() > visible ? input.size() - visible : 0) + "_", Tone::selection);
                 line(height - 1, " Enter apply  Esc cancel", Tone::quiet);
             } else {
-                std::string_view keys = help ? "? or Esc close help" : screen == Screen::overview ?
-                    "Enter incidents  r refresh" : detail ? "Enter inspect  Arrows scroll  Esc back" : evidence ?
+                std::string_view keys = help ? "? or Esc close help" : screen == Screen::source ?
+                    "Esc summary  Up/Down scroll  3 timeline" : story() ?
+                    (story_focus == std::string::npos ? "Tab pick evidence  Enter timeline  Up/Down scroll" :
+                    "Enter open evidence  Tab next evidence  Up/Down scroll") : screen == Screen::overview ?
+                    "Enter start  2 all incidents  r refresh" : detail ? "Enter inspect  Arrows scroll  Esc back" : evidence ?
                     "Enter close  Arrows scroll  Esc back" : screen == Screen::incidents ?
-                    "Enter inspect  i details  Arrows select  f find" : screen == Screen::timeline ?
+                    (browse_for == Screen::reconstruction ? "Enter read summary  i details  Arrows select  f find" :
+                     "Enter inspect  i details  Arrows select  f find") : screen == Screen::timeline ?
                     "Enter evidence  +/- zoom  Space play  / filter  Esc back" :
                     "Enter evidence  Arrows select  / filter  Esc back";
                 bar(height - 2, std::string(" ") + std::string(keys), Tone::selection);

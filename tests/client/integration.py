@@ -30,7 +30,7 @@ START = 2**53 + 1
 MANIFEST = {"incident_id": INCIDENT, "schema_version": 1, "manual_signals": 1,
             "note": 'synthetic "trace"'}
 
-# Keep in sync with src/core/store.cpp. These tests don't require a native trace parser.
+# A populated v2 database exercises read-only compatibility without a native parser.
 SCHEMA = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE incidents(id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, manifest TEXT NOT NULL,
@@ -116,17 +116,51 @@ class CliTest(FixtureTest):
     def query(self, *args):
         return json.loads(self.command(IRISCTL, "--db", self.db, *args).stdout)
 
+    def test_verified_backup_and_restore_with_live_wal(self):
+        save = self.root / "backup with spaces.sqlite3"
+        restored = self.root / "restored.sqlite3"
+        with closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("UPDATE incidents SET revision=9 WHERE id=?", (INCIDENT,))
+            writer.commit()
+            expected = self.query("incidents", "show", INCIDENT)
+            writer.execute("UPDATE incidents SET revision=10 WHERE id=?", (INCIDENT,))
+            self.assertEqual(json.loads(self.command(IRISCTL, "--db", self.db, "database", "backup", save).stdout),
+                             {"verified": True})
+            self.assertEqual(save.stat().st_mode & 0o777, 0o600)
+            self.command(IRISCTL, "--db", save, "database", "backup", restored)
+            self.assertEqual(json.loads(self.command(IRISCTL, "--db", restored, "incidents", "show", INCIDENT).stdout),
+                             expected)
+            self.assertEqual(expected["revision"], 9)
+            for name in (save, self.db, self.root / "dangling", self.root / "stale"):
+                if name.name == "dangling":
+                    name.symlink_to(self.missing_db)
+                if name.name == "stale":
+                    Path(str(name) + "-wal").touch()
+                self.command(IRISCTL, "--db", self.db, "database", "backup", name, code=5)
+            self.assertFalse(self.missing_db.exists())
+            self.assertFalse(list(self.root.glob(".iris-backup-*")))
+
+    def test_backup_rejects_inconsistent_database_without_publishing(self):
+        output = self.root / "rejected.sqlite3"
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO evidence VALUES (?, 9999, NULL, 'schedule', 'UNKNOWN', 1)", (INCIDENT,))
+        self.command(IRISCTL, "--db", self.db, "database", "backup", output, code=5)
+        self.assertFalse(output.exists())
+        self.assertFalse(list(self.root.glob(".iris-backup-*")))
+
     def test_status_and_incidents(self):
         self.assertEqual(self.query("status", "--json"),
                          {"schema_version": 1, "state": "offline", "incidents": 2})
         first = self.query("incidents", "list", "--limit", "1")
         self.assertEqual(first, {"rows": [{"id": INCIDENT, "trigger": "manual",
-                                          "sha256": SHA, "revision": 3}],
+                                          "sha256": SHA, "revision": 3, "scenario": None}],
                                  "next": {"after_id": INCIDENT}})
         second = self.query("incidents", "list", "--limit", "1", "--after-id",
                             first["next"]["after_id"])
         self.assertEqual(second, {"rows": [{"id": SECOND, "trigger": "abnormal_exit",
-                                           "sha256": SHA, "revision": 1}], "next": None})
+                                           "sha256": SHA, "revision": 1, "scenario": None}], "next": None})
         self.assertEqual(self.query("incidents", "list", "--after-id", SECOND),
                          {"rows": [], "next": None})
         self.assertEqual(self.query("incidents", "show", INCIDENT),
@@ -193,6 +227,93 @@ class CliTest(FixtureTest):
         self.assertIsNone(page["rows"][0]["native_scope"])
         self.assertIsNone(page["next"])
 
+    def test_deadline_fields_by_database_version(self):
+        fields = ("task_id", "job_id", "relative_deadline_ns", "deadline")
+        for version in (2, 1):
+            if version == 1:
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.executescript("ALTER TABLE events DROP COLUMN peer_pid;"
+                                     "ALTER TABLE events DROP COLUMN native_scope; PRAGMA user_version=1;")
+            row = self.query("events", INCIDENT, "--limit", "1")["rows"][0]
+            self.assertEqual([row[k] for k in fields], [None] * 4)
+            self.assertEqual(row["parser_version"], 1)
+
+    def test_deadline_evidence(self):
+        finding = {"lateness_ns": 10}
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript("ALTER TABLE events ADD COLUMN task_id INTEGER;"
+                             "ALTER TABLE events ADD COLUMN job_id INTEGER;"
+                             "ALTER TABLE events ADD COLUMN relative_deadline_ns INTEGER; PRAGMA user_version=3;")
+            db.execute("UPDATE incidents SET parser_version=2 WHERE id=?", (SECOND,))
+            db.execute("UPDATE events SET type='TASK_RELEASE',task_id=0,job_id=3,relative_deadline_ns=? "
+                       "WHERE incident=? AND record_index=1", (START, SECOND))
+            db.execute("UPDATE events SET type='TASK_COMPLETE',task_id=0,job_id=3,ts_ns=? "
+                       "WHERE incident=? AND record_index=2", (2 * START + 11, SECOND))
+            db.execute("INSERT INTO evidence VALUES (?,1,2,'deadline',?,1)", (SECOND, json.dumps(finding)))
+        row, = self.query("events", SECOND, "--type", "TASK_RELEASE")["rows"]
+        self.assertEqual([row[k] for k in ("task_id", "job_id", "relative_deadline_ns", "deadline")],
+                         [0, 3, START, finding])
+        self.assertEqual((row["parser_version"], row["quality"], row["endpoint"], row["algorithm_version"]),
+                         (2, "observed", 2, 1))
+
+    def test_report_formats_and_provenance(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE incidents SET manifest=json_set(manifest,'$.drop_markers',2) WHERE id=?", (INCIDENT,))
+            db.execute("UPDATE events SET ts_ns=? WHERE incident=? AND record_index=8", (START + 5000012, INCIDENT))
+            db.execute("UPDATE events SET ts_ns=? WHERE incident=? AND record_index=12", (START + 5000000, INCIDENT))
+            db.execute("INSERT INTO evidence VALUES (?,4,12,'schedule','READY',1)", (INCIDENT,))
+            db.executemany("INSERT INTO evidence VALUES (?,?,?, 'deadline',?,1)", (
+                (INCIDENT, 1, None, '{"status":"indeterminate"}'),
+                (INCIDENT, 8, 12, '{"status":"late","absolute_deadline_ns":9007199254740993,"lateness_ns":1}'),
+                (INCIDENT, 10, 12, '{"status":"open_violation","absolute_deadline_ns":9007199254740994}'),
+                (INCIDENT, 11, 12, '{"status":"on_time","lateness_ns":0}'),
+            ))
+        args = ("--db", self.db, "report", INCIDENT)
+        raw = self.command(IRISCTL, *args).stdout
+        self.assertEqual(raw, self.command(IRISCTL, *args, "--format", "json").stdout)
+        report = json.loads(raw)
+        self.assertEqual((report["schema_version"], report["rules_version"], report["analysis_revision"],
+                          report["parser_version"], report["artifact_sha256"]), (1, 1, 3, 1, SHA))
+        self.assertEqual(report["capture"]["first_sat_ns"], str(START))
+        self.assertEqual(report["capture"]["trace_gaps"], 1)
+        self.assertEqual(report["finding_counts"], {"deadline_indeterminate": 1, "deadline_violation": 2,
+                         "ipc_delay": 1, "ready_delay": 1, "recorder_drop": 1, "trace_gap": 1})
+        rows = {row["id"]: row for row in report["findings"]}
+        self.assertEqual(rows[f"{INCIDENT}:ipc_delay:6"]["evidence_ids"], [f"{INCIDENT}:{i}" for i in (6, 7, 8)])
+        self.assertEqual(rows[f"{INCIDENT}:ready_delay:4"]["classification"], "inference")
+        self.assertEqual(rows[f"{INCIDENT}:deadline_indeterminate:1"]["classification"], "unknown")
+        self.assertEqual(rows[f"{INCIDENT}:deadline_violation:8"]["details"]["absolute_deadline_ns"], str(START))
+        self.assertIsNone(rows[f"{INCIDENT}:deadline_violation:10"]["details"]["lateness_ns"])
+        self.assertEqual(rows[f"{INCIDENT}:recorder_drop:-1"]["evidence_ids"], [f"{INCIDENT}:manifest#/drop_markers"])
+        self.assertEqual(report["timeline"][0]["event_id"], f"{INCIDENT}:9")
+        markdown_args = (*args, "--format", "markdown")
+        md = self.command(IRISCTL, *markdown_args).stdout
+        self.assertEqual(md, self.command(IRISCTL, *markdown_args).stdout)
+        self.assertIn("## Timeline highlights", md)
+        self.assertIn("### inference:", md)
+        self.assertTrue(all(row_id in md for row_id in rows))
+        crash = self.query("report", SECOND)["findings"]
+        self.assertEqual(len(crash), 1)
+        self.assertEqual(crash[0]["evidence_ids"], [f"{SECOND}:manifest#/child_exit"])
+
+    def test_report_empty_and_sample_limits(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM events WHERE incident=?", (SECOND,))
+            db.execute("UPDATE incidents SET manifest='{}' WHERE id=?", (SECOND,))
+        report = self.query("report", SECOND)
+        self.assertEqual((report["findings"], report["finding_counts"], report["timeline"]), ([], {}, []))
+        self.assertIsNone(report["capture"]["first_sat_ns"])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executemany("INSERT INTO events(incident,record_index,ts_ns,cpu,type,native_header,low_cycles) "
+                           "VALUES (?,?,?,0,'TRACE_GAP',0,0)", ((SECOND, i, i) for i in range(1, 23)))
+        report = self.query("report", SECOND)
+        self.assertEqual(report["finding_counts"], {"trace_gap": 22})
+        self.assertEqual([f["evidence_ids"][0] for f in report["findings"]], [f"{SECOND}:{i}" for i in range(1, 21)])
+        self.assertEqual(len(report["timeline"]), 20)
+        self.command(IRISCTL, "--db", self.db, "report", MISSING, code=5)
+        self.command(IRISCTL, "report", INCIDENT, code=2)
+        self.command(IRISCTL, "--db", self.db, "report", INCIDENT, "--format", "xml", code=2)
+
     def test_usage_errors(self):
         self.assertIn("usage:", self.command(IRISCTL, "--help").stdout)
         for args in ((), ("unknown",), ("--db",), ("incidents", "show"), ("status", "--limit", "1"),
@@ -215,7 +336,7 @@ class CliTest(FixtureTest):
         self.assertFalse(self.missing_db.exists())
         unsupported = self.root / "unsupported.db"
         with closing(sqlite3.connect(unsupported)) as db:
-            db.execute("PRAGMA user_version=3")
+            db.execute("PRAGMA user_version=4")
         result = self.command(IRISCTL, "--db", unsupported, "status", code=5)
         self.assertIn("unsupported analysis database version", result.stderr)
         if not sys.platform.startswith("qnx"):
@@ -385,7 +506,7 @@ class TuiTest(FixtureTest):
         self.resize(20, 64)
         self.wait_screen("IRIS | Database", "State: offline", "Incidents: 2", "[Enter] Browse incidents")
         self.send(b"\r")
-        self.wait_screen("Enter inspect", f"> {INCIDENT}", "Row 1/2")
+        self.wait_screen("Enter read summary", f"> {INCIDENT}", "Row 1/2")
         self.resize(32, 110)
         self.send(b"?")
         self.wait_screen("Navigation", "Space: event playback")
@@ -395,6 +516,9 @@ class TuiTest(FixtureTest):
         self.wait_screen("Incident evidence", "Manifest:", "synthetic")
         self.send(b"2")
         self.wait_screen(f"> {INCIDENT}", "Row 1/2")
+        self.send(b"\r")
+        self.wait_screen("Incident reconstruction", "What happened", "No wall-clock time was recorded",
+                         "Root cause not established")
         self.send(b"\r")
         self.wait_screen("Timeline / scheduling", f"Window (ns): {START} .. {START + 40}",
                          "CPU 0", "7/1#1", "TRACE_GAP", "Row 1/5")
@@ -440,7 +564,9 @@ class TuiTest(FixtureTest):
         self.send(b"\r")
         self.wait_screen(f"> {INCIDENT}")
         self.send(b"\r")
-        grid = self.wait_screen("SCHEDULING LANES", "Offset from view start", "+0ns", "+40ns",
+        self.wait_screen("Incident reconstruction")
+        self.send(b"\r")
+        grid = self.wait_screen("ACTIVITY TIMELINE", "Elapsed in view", "+0ns", "+40ns",
                                 "EVENT STREAM", "EVENT INSPECTOR", "THREAD_STATE #2", "State: RUNNING", "w page/full")
         golden = Path(__file__).with_name("timeline-120x30.txt").read_text().splitlines()
         self.assertEqual(grid.split("\n"), golden, grid)
@@ -448,7 +574,7 @@ class TuiTest(FixtureTest):
         self.assertIn("| EVENT INSPECTOR", headers.replace("|  ", "| "))
         self.assertIn("CPU 0", grid)
         self.send(b"]")
-        self.wait_screen("THREAD_STATE #4", "CPU 1 | PID/TID 8/2", "State: READY", f"SAT time: {START} ns")
+        self.wait_screen("THREAD_STATE #4", "CPU 1 | PID/TID 8/2", "State: READY", "In view: +0ns", f"SAT time: {START} ns")
         self.send(b"\r")
         self.wait_screen("Event evidence", "event_id: " + INCIDENT + ":4")
         self.send(b"q")
@@ -459,7 +585,9 @@ class TuiTest(FixtureTest):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("DELETE FROM evidence WHERE incident=?", (INCIDENT,))
             db.execute("DELETE FROM events WHERE incident=?", (INCIDENT,))
-            db.executemany("INSERT INTO events VALUES (?, ?, ?, 0, ?, 'RUNNING', 7, 1, 1, 1, NULL, NULL, 42, ?)", (
+            db.executemany("INSERT INTO events(incident,record_index,ts_ns,cpu,type,state,pid,tid,"
+                           "process_instance,thread_instance,native_header,low_cycles) "
+                           "VALUES (?, ?, ?, 0, ?, 'RUNNING', 7, 1, 1, 1, 42, ?)", (
                 (INCIDENT, index, START + offset, "TRACE_GAP" if index == 12 else "THREAD_STATE", index)
                 for index, offset in enumerate(offsets)
             ))
@@ -471,16 +599,18 @@ class TuiTest(FixtureTest):
         self.send(b"\r")
         self.wait_screen(f"> {INCIDENT}")
         self.send(b"\r")
+        self.wait_screen("Incident reconstruction")
+        self.send(b"\r")
         page = self.wait_screen(f"Page window (ns): {START} .. {START + 310}", "Row 1/32 | More pages")
         lane = next(line.split()[-1] for line in page.splitlines() if line.startswith("CPU 0"))
         self.assertGreater(lane.count("R"), lane.count("?"))
         gap_col = 120 * (len(lane) - 1) // 310
-        self.assertEqual(lane[gap_col], "?")          # Explicit gap inside page.
+        self.assertEqual(lane[gap_col], "!")          # Explicit gap inside page.
         self.assertEqual(lane[-1], "?")              # Uncertain page boundary.
 
         self.send(b"w")
-        full = self.wait_screen(f"Window (ns): {START} .. {START + offsets[-1]}", "CPU 0 " + "?" * len(lane))
-        self.assertEqual(set(next(line.split()[-1] for line in full.splitlines() if line.startswith("CPU 0"))), {"?"})
+        full = self.wait_screen(f"Window (ns): {START} .. {START + offsets[-1]}", "CPU 0 !" + "?" * (len(lane) - 1))
+        self.assertEqual(set(next(line.split()[-1] for line in full.splitlines() if line.startswith("CPU 0"))), {"!", "?"})
         self.send(b"w")
         self.wait_screen(f"Page window (ns): {START} .. {START + 310}")
         self.send(b"+")
@@ -502,6 +632,8 @@ class TuiTest(FixtureTest):
         self.send(b"\r")
         self.wait_screen(f"> {INCIDENT}")
         self.send(b"\r")
+        self.wait_screen("Incident reconstruction")
+        self.send(b"\r")
         grid = self.wait_screen(f"Single timestamp (ns): {START + 10} (no duration)",
                                 "NANOSLEEP", "Row 1/1 | Last page")
         lane = next(line for line in grid.splitlines() if line.startswith("7/1#1"))
@@ -522,6 +654,35 @@ class TuiTest(FixtureTest):
         self.assertNotIn("LATENCY (ns)", header)
         self.send(b"\r")
         self.wait_screen("Event evidence", "latency_ns: 3", "endpoint: 7")
+        self.send(b"q")
+        self.assert_restored()
+
+    def test_reconstruction_explains_crash_and_exact_elapsed_time(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM evidence WHERE incident=?", (INCIDENT,))
+            db.execute("DELETE FROM events WHERE incident=?", (INCIDENT,))
+            db.execute("DELETE FROM incidents WHERE id=?", (INCIDENT,))
+            db.execute("UPDATE incidents SET manifest=? WHERE id=?", (json.dumps({
+                "child_exit": {"kind": "abnormal_exit", "pid": 7, "signal": 9},
+                "trigger_unix_seconds": 1735689600,
+            }), SECOND))
+            db.execute("UPDATE events SET type='PROCESS_EXIT', pid=7 WHERE incident=? AND record_index=51", (SECOND,))
+        self.start("--db", self.db, rows=30, cols=90)
+        self.wait_screen("Read what happened")
+        self.send(b"\r")
+        self.wait_screen("Incident reconstruction", "stopped unexpectedly (process 7, signal 9)",
+                         "2025-01-01 00:00:00 UTC (device clock)", "Root cause not established",
+                         "+50ns  Process 7 exited", SECOND + ":51", "check application and supervisor logs")
+        self.send(b"\t\r")
+        self.wait_screen("Source manifest", "Original capture metadata", "Manifest:")
+        self.send(b"\x1b")
+        self.wait_screen("Incident reconstruction", "Enter open evidence", "What happened", SECOND + ":51")
+        self.send(b"\t\r")
+        self.wait_screen("Source event", "Exact record linked from the summary", "event_id: " + SECOND + ":51")
+        self.send(b"\x1b")
+        self.wait_screen("Incident reconstruction", "Enter open evidence", SECOND + ":51")
+        self.send(b"i")
+        self.wait_screen("Incident evidence", "Manifest:")
         self.send(b"q")
         self.assert_restored()
 

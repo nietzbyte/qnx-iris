@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "incident_id": "incident-Demo01",
+  "trace": "trace.kev",
+  "bytes": 66553,
+  "sha256": "52188839ddc8625cb5e6625228f5101687a57eacbe34a98f04b2694c678f7498",
+  "capture_mode": "ring",
+  "clock_domain": "target-monotonic",
+  "armed_ns": "0",
+  "trigger_ns": "0",
+  "stop_requested_ns": "0",
+  "previous_stop_requested_ns": null,
+  "pre_trigger_seconds_target": 0,
+  "actual_pretrigger_ns": null,
+  "drop_markers": null,
+  "missed_triggers_total": 0,
+  "manual_signals": 0,
+  "child_exit": null,
+  "demo": true,
+  "fixture": "tests/fixtures/qnx-x86_64/platform-smoke.kev"
+}

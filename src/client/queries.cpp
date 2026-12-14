@@ -1,4 +1,5 @@
 #include "client.hpp"
+#include "report.hpp"
 #include "../core/database.hpp"
 #include <cerrno>
 #include <chrono>
@@ -29,13 +30,18 @@ Request parse(Database &db, uint16_t opcode, std::string_view json) {
             request.limit = static_cast<int>(n);
             continue;
         }
-        auto *text = key == "incident" && (rows || opcode == ipc::get_incident) ? &request.incident :
+        auto *text = key == "incident" && (rows || opcode == ipc::get_incident || opcode == ipc::get_reconstruction) ? &request.incident :
                      key == "after_id" && opcode == ipc::list_incidents ? &request.after_id :
                      key == "type" && rows ? &request.type : nullptr;
         if (text) {
             *text = fields.text(2);
             if (kind != "text" || text->empty() || text->size() > 64 || text->find_first_not_of(
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != text->npos) invalid();
+            continue;
+        }
+        if (key == "record_index" && opcode == ipc::get_events) {
+            if (kind != "integer" || fields.text(3) != "integer" || fields.number(2) < 0) invalid();
+            request.record_index = fields.number(2);
             continue;
         }
         auto *n = key == "from" ? &request.from : key == "to" ? &request.to :
@@ -47,6 +53,8 @@ Request parse(Database &db, uint16_t opcode, std::string_view json) {
     }
     if ((opcode != ipc::list_incidents && request.incident.empty()) ||
         bool(request.after_ts) != bool(request.after_seq) ||
+        (request.record_index && (request.after_ts || request.from || request.to || request.pid ||
+                                  request.tid || request.cpu || !request.type.empty())) ||
         (request.from && request.to && *request.to < *request.from)) invalid();
     return request;
 }
@@ -71,18 +79,19 @@ struct Queries::Impl {
         sqlite3_busy_timeout(db.db, 50);
         db.exec("PRAGMA trusted_schema=OFF");
         Statement version(db, "PRAGMA user_version");
-        if (!version.row() || (version.number(0) != 1 && version.number(0) != 2))
+        if (!version.row() || version.number(0) < 1 || version.number(0) > 3)
             throw std::runtime_error("unsupported analysis database version");
-        // v1 databases predate the COMM peer/scope columns; report them as
-        // NULL instead of failing the query.
-        Statement cols(db, "SELECT count(*) FROM pragma_table_info('events') WHERE name='peer_pid'");
-        comm = cols.row() && cols.number(0) != 0;
+        schema_version = version.number(0);
     }
     Database db;
-    bool comm = false;
+    Number schema_version;
 };
 Queries::Queries(const fs::path &database) : impl(new Impl(database)) {}
 Queries::~Queries() = default;
+
+std::string Queries::report(const std::string &incident, bool markdown) {
+    return render_report(impl->db, incident, markdown);
+}
 
 std::string Queries::run(uint16_t opcode, std::string_view payload) {
     auto &db = impl->db;
@@ -102,12 +111,21 @@ std::string Queries::run(uint16_t opcode, std::string_view payload) {
             return s.text(0);
         }
         if (opcode != ipc::list_incidents && opcode != ipc::get_incident && opcode != ipc::get_timeline &&
-            opcode != ipc::get_events && opcode != ipc::get_ipc) throw ipc::Error(ENOTSUP, "unsupported query");
+            opcode != ipc::get_events && opcode != ipc::get_ipc && opcode != ipc::get_reconstruction)
+            throw ipc::Error(ENOTSUP, "unsupported query");
         auto r = parse(db, opcode, payload);
+        if (opcode == ipc::get_reconstruction) {
+            auto result = render_report(db, r.incident, false, true);
+            if (result.size() > ipc::max_payload) throw ipc::Error(EMSGSIZE, "reconstruction too large");
+            return result;
+        }
         if (opcode == ipc::list_incidents) {
             Statement s(db, R"sql(SELECT json_object('id',id,'trigger',coalesce(json_extract(manifest,'$.child_exit.kind'),
                 CASE WHEN json_extract(manifest,'$.manual_signals')>0 THEN 'manual' END),
-                'sha256',sha256,'revision',revision),json_object('after_id',id)
+                 'sha256',sha256,'revision',revision,
+                 'scenario',CASE WHEN json_type(manifest,'$.demo')='true' THEN
+                   CASE json_extract(manifest,'$.demo_scenario') WHEN 'deadline_miss' THEN 'Missed deadline'
+                   ELSE 'Platform demo' END END),json_object('after_id',id)
                 FROM incidents WHERE id>? ORDER BY id LIMIT ?)sql");
             s.bind(1, r.after_id);
             s.bind(2, r.limit + 1);
@@ -136,6 +154,7 @@ std::string Queries::run(uint16_t opcode, std::string_view payload) {
                 AND (?7 IS NULL OR type=?7))sql";
         // Keep gaps visible on timeline even when a filter would hide their source row.
         sql += timeline ? " OR type='TRACE_GAP')" : ")";
+        if (r.record_index) sql += " AND record_index=?13";
         if (r.after_ts) {
             if (*r.after_ts == -1) sql += " AND (ts_ns IS NOT NULL OR record_index>?9)";
             else sql += " AND (ts_ns,record_index)>(?8,?9)";
@@ -153,14 +172,18 @@ std::string Queries::run(uint16_t opcode, std::string_view payload) {
             'endpoint',d.endpoint,'end_ns',stop.ts_ns,'latency_ns',CASE WHEN d.value='matched' THEN stop.ts_ns-e.ts_ns END,
             'algorithm_version',d.algorithm_version,'native_header',e.native_header,'low_cycles',e.low_cycles,
             'native_key',e.native_key,)sql";
-        sql += impl->comm ? "'peer_pid',e.peer_pid,'native_scope',nullif(e.native_scope,''),"
-                          : "'peer_pid',NULL,'native_scope',NULL,";
+        sql += impl->schema_version >= 2 ? "'peer_pid',e.peer_pid,'native_scope',nullif(e.native_scope,''),"
+                                         : "'peer_pid',NULL,'native_scope',NULL,";
+        sql += impl->schema_version >= 3 ? "'task_id',e.task_id,'job_id',e.job_id,'relative_deadline_ns',e.relative_deadline_ns,"
+                                         : "'task_id',NULL,'job_id',NULL,'relative_deadline_ns',NULL,";
+        if (!timeline && !messages) sql += "'deadline',json(d.value),";
         sql += R"sql('correlation_id',nullif(e.correlation,''),
             'quality',CASE WHEN e.type='TRACE_GAP' THEN 'gap' WHEN e.ts_ns IS NULL THEN 'uncalibrated'
-                       ELSE coalesce(d.value,'observed') END),coalesce(e.ts_ns,-1),e.record_index
+                        WHEN d.kind='deadline' THEN 'observed' ELSE coalesce(d.value,'observed') END),coalesce(e.ts_ns,-1),e.record_index
           FROM chosen e LEFT JOIN evidence d ON d.rowid=(SELECT x.rowid FROM evidence x
              WHERE x.incident=e.incident AND x.source=e.record_index AND )sql";
-        sql += timeline ? "x.kind='schedule'" : messages ? "x.kind IN('ipc','ipc_request','ipc_reply')" : "0";
+        sql += timeline ? "x.kind='schedule'" : messages ? "x.kind IN('ipc','ipc_request','ipc_reply')" :
+               impl->schema_version >= 3 ? "x.kind='deadline'" : "0";
         sql += " LIMIT 1) LEFT JOIN events stop ON stop.incident=e.incident AND stop.record_index=d.endpoint"
                " ORDER BY e.ts_ns,e.record_index";
         Statement s(db, sql.c_str());
@@ -169,6 +192,7 @@ std::string Queries::run(uint16_t opcode, std::string_view payload) {
         if (!r.type.empty()) s.bind(7, r.type);
         s.bind(8, r.after_ts); s.bind(9, r.after_seq); s.bind(10, r.limit + 1);
         s.bind(11, incident.text(0)); s.bind(12, incident.number(1));
+        if (r.record_index) s.bind(13, r.record_index);
         return page(s, r.limit, false);
     } catch (const ipc::Error &) {
         throw;

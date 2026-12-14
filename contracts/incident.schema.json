@@ -55,6 +55,11 @@
       "type": "string",
       "pattern": "^(0|[1-9][0-9]*)$"
     },
+    "trigger_unix_seconds": {
+      "description": "Target wall-clock time when the recorder first observed the trigger; not a SAT clock calibration.",
+      "type": "integer",
+      "minimum": 1
+    },
     "stop_requested_ns": {
       "type": "string",
       "pattern": "^(0|[1-9][0-9]*)$"

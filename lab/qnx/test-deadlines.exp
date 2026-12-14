@@ -1,0 +1,78 @@
+#!/usr/bin/env expect
+# Boot a disposable snapshot, capture real USER events, inspect the imported evidence.
+if {$argc < 2 || $argc > 3} { error "usage: expect lab/qnx/test-deadlines.exp IMAGE_DIR DISK_IMAGE ?NEW_TRACE_FILE?" }
+if {$argc == 3} {
+    set trace_out [file normalize [lindex $argv 2]]
+    if {[file exists $trace_out] || [file type [file dirname $trace_out]] ne "directory"} {
+        error "trace output must be a new file in an existing directory"
+    }
+}
+set image [file normalize [lindex $argv 0]]
+set disk [string map {, ,,} [file normalize [lindex $argv 1]]]
+set timeout 120
+
+proc run {cmd} {
+    send -- "$cmd; echo CHECK_done=\$?\r"
+    expect {
+        -re {CHECK_done=([0-9]+)\r*\n} {
+            if {$expect_out(1,string) != 0} { error "guest command failed: $cmd" }
+            return $expect_out(buffer)
+        }
+        timeout { error "timeout: $cmd" }
+        eof { error "unexpected EOF: $cmd" }
+    }
+}
+
+spawn qemu-system-x86_64 -accel tcg -machine pc -cpu max -m 1024 -smp 1 \
+    -kernel $image/ifs.bin -drive "file=$disk,format=raw,if=ide,snapshot=on" \
+    -nic none -display none -monitor none -serial stdio -no-reboot
+match_max 32768
+expect {
+    "Startup complete" {}
+    timeout { error "guest boot timed out" }
+    eof { error "guest boot failed" }
+}
+run {export PATH=/data/iris:$PATH LD_LIBRARY_PATH=/data/iris/lib TERM=qansi; uname -a}
+run {spool=/data/deadline-test; mkdir "$spool"}
+# All markers precede the manual trigger; avoid aging them out of the guest ring.
+run {iris-recorder --config /data/iris/recorder.json --spool "$spool" --tracelogger /data/iris/tracelogger --post-seconds 0 >/tmp/rec.log 2>&1 & rec=$!}
+run {for i in 1 2 3 4 5 6 7 8 9 10; do grep -q state=Armed /tmp/rec.log && break; sleep 1; done; grep state=Armed /tmp/rec.log}
+run {iris-deadline-workload && iris-deadline-workload --invalid-markers && kill -USR1 "$rec"}
+run {for i in 1 2 3 4 5 6 7 8 9 10; do grep -q sealed=true /tmp/rec.log && break; sleep 1; done; grep sealed=true /tmp/rec.log}
+# A seal is published before the next tracelogger is ready to handle SIGINT.
+run {for i in 1 2 3 4 5 6 7 8 9 10; do test "$(grep -c state=Armed /tmp/rec.log)" -ge 2 && break; sleep 1; done; cat /tmp/rec.log; test "$(grep -c state=Armed /tmp/rec.log)" -ge 2}
+run {kill -TERM "$rec" && wait "$rec"; rc=$?; cat /tmp/rec.log; test "$rc" -eq 0}
+run {set -- "$spool"/incident-*; test "$#" -eq 1 && bundle=$1 && mid=${bundle##*/} && cat "$bundle/manifest.json"}
+run {irisctl --db /tmp/deadlines.db bundle import "$bundle"}
+set pages {}
+foreach kind {TASK_RELEASE TASK_COMPLETE USER_MARKER} {
+    set out [run "irisctl --db /tmp/deadlines.db events \"\$mid\" --type $kind --json"]
+    if {![regexp -line {^(\{"rows":.*\})\r*$} $out -> page]} { error "missing $kind page" }
+    lappend pages $page
+}
+run {irisctl --db /tmp/deadlines.db report "$mid" > /tmp/report.json && irisctl --offline "$bundle" report "$mid" > /tmp/offline.json && test "$(openssl dgst -sha256 </tmp/report.json)" = "$(openssl dgst -sha256 </tmp/offline.json)"}
+run {irisctl --db /tmp/deadlines.db report "$mid" --format markdown > /tmp/report.md && irisctl --offline "$bundle" report "$mid" --format markdown > /tmp/offline.md && test "$(openssl dgst -sha256 </tmp/report.md)" = "$(openssl dgst -sha256 </tmp/offline.md)" && grep '^# IRIS incident report$' /tmp/report.md && grep 'deadline_violation' /tmp/report.md}
+set out [run {cat /tmp/report.json}]
+if {![regexp -line {^(\{"schema_version":.*\})\r*$} $out -> report]} { error "missing RCA report" }
+lappend pages $report
+puts [exec python3 [file join [file dirname [info script]] check-deadlines.py] << [join $pages \n]]
+if {[info exists trace_out]} {
+    match_max 2097152
+    # Transfer the verified trace over the serial console; keep networking disabled.
+    log_user 0
+    set out [run {printf '\nTRACE_%s\n' begin; openssl base64 -in "$bundle/trace.kev"}]
+    log_user 1
+    if {![regexp {TRACE_begin\r*\n([A-Za-z0-9+/=\r\n]+)CHECK_done=0} $out -> encoded]} {
+        error "missing trace export"
+    }
+    exec openssl base64 -d -out $trace_out << [string map {\r {}} $encoded]
+    puts "Exported trace to $trace_out"
+}
+send -- "sync; shutdown\r"
+expect {
+    eof {}
+    timeout { error "guest did not shut down" }
+}
+set status [wait]
+if {[llength $status] != 4 || [lrange $status 2 3] ne {0 0}} { error "QEMU exit: $status" }
+puts "PASS: QNX deadline markers and offline report"

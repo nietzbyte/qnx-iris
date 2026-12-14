@@ -8,7 +8,7 @@ namespace iris::ipc {
 constexpr size_t header_size = 16, max_payload = 65536;
 constexpr uint16_t get_health = 1;
 constexpr uint16_t list_incidents = 3, get_incident = 4, get_timeline = 5, get_events = 6,
-                   get_ipc = 13;
+                   get_ipc = 13, get_reconstruction = 14;
 struct Frame {
     uint16_t opcode;
     uint32_t request;

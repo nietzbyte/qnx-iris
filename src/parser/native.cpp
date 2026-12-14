@@ -1,6 +1,7 @@
 #include "../core/analysis.hpp"
 #include <stdexcept>
 #ifdef __QNX__
+#include "deadline_wire.hpp"
 #include <sys/trace.h>
 #include <sys/traceparser.h>
 #include <charconv>
@@ -54,7 +55,9 @@ const Kind profile[] = {{_NTO_TRACE_CONTROL, _NTO_TRACE_CONTROLBUFFER, "BUFFER"}
                         {_NTO_TRACE_COMM, _NTO_TRACE_COMM_SPULSE_UN, "IPC_PULSE", "SEND"},
                         {_NTO_TRACE_USER, 700, "IPC_SEND"},
                         {_NTO_TRACE_USER, 701, "IPC_RECEIVE"},
-                        {_NTO_TRACE_USER, 702, "IPC_REPLY"}};
+                        {_NTO_TRACE_USER, 702, "IPC_REPLY"},
+                        {_NTO_TRACE_USER, deadline_wire::release, "TASK_RELEASE"},
+                        {_NTO_TRACE_USER, deadline_wire::complete, "TASK_COMPLETE"}};
 struct Cpu {
     Maybe sequence;
     std::optional<uint64_t> anchor;
@@ -126,7 +129,9 @@ int observe(traceparser_state *handle, void *data, unsigned header, unsigned low
         e.header = header;
         e.low_cycles = low;
         auto &cpu = p.cpus[e.cpu];
-        if (n < (e.type == "TRACE_GAP" ? 1u : 2u)) throw std::runtime_error("short SAT record");
+        const bool task = kind.cls == _NTO_TRACE_USER &&
+                          (kind.code == deadline_wire::release || kind.code == deadline_wire::complete);
+        if (!task && n < (e.type == "TRACE_GAP" ? 1u : 2u)) throw std::runtime_error("short SAT record");
         if (e.type == "BUFFER") {
             ++p.buffers;
             e.native_key = words[0];
@@ -152,6 +157,17 @@ int observe(traceparser_state *handle, void *data, unsigned header, unsigned low
         } else if (kind.cls == _NTO_TRACE_THREAD) {
             e.pid = words[0];
             e.tid = words[1];
+        } else if (task) {
+            bool release = kind.code == deadline_wire::release;
+            if (n == deadline_wire::word_count && words[0] == deadline_wire::magic &&
+                words[5] == ~deadline_wire::magic &&
+                (release ? (words[4] <= 0x7fffffffu && (words[3] || words[4])) : (!words[3] && !words[4]))) {
+                e.task_id = words[1];
+                e.job_id = words[2];
+                if (release) e.relative_deadline_ns = (int64_t(words[4]) << 32) | words[3];
+            } else {
+                e.type = "USER_MARKER";
+            }
         } else if (kind.cls == _NTO_TRACE_USER) {
             if (words[0] == 0x49524953)
                 e.correlation = "marker-" + std::to_string(words[1]);

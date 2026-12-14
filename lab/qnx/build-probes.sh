@@ -40,7 +40,7 @@ build_probes() {
         local cpp_flags=(-Vgcc_ntox86_64 -std=c++17 -D_QNX_SOURCE)
         q++ "${cpp_flags[@]}" src/recorder/main.cpp src/recorder/options.cpp src/recorder/spool.cpp -lcrypto -ltraceparser -ljson -o "$out/iris-recorder"
         local core=(src/core/reconstruction.cpp src/core/store.cpp src/parser/native.cpp)
-        local clients=(src/daemon/{protocol,service}.cpp src/client/{client,queries}.cpp)
+        local clients=(src/daemon/{protocol,service}.cpp src/client/{client,queries,report}.cpp)
         q++ "${cpp_flags[@]}" "${core[@]}" "${clients[@]}" src/daemon/main.cpp -lsqlite3 -lcrypto -ltraceparser -o "$out/iris-analyzerd"
         q++ "${cpp_flags[@]}" "${core[@]}" "${clients[@]}" src/client/cli.cpp -lsqlite3 -lcrypto -ltraceparser -o "$out/irisctl"
         q++ "${cpp_flags[@]}" "${core[@]}" "${clients[@]}" src/client/tui.cpp -lsqlite3 -lcrypto -ltraceparser -lncurses -o "$out/iris"
@@ -50,11 +50,12 @@ build_probes() {
         q++ "${cpp_flags[@]}" tests/smoke/sqlite.cpp -lsqlite3 -o "$out/iris-sqlite-smoke"
         q++ "${cpp_flags[@]}" tests/smoke/terminal.cpp -lncurses -o "$out/iris-terminal-smoke"
         q++ "${cpp_flags[@]}" tests/smoke/ipc.cpp -o "$out/iris-ipc-smoke"
+        q++ "${cpp_flags[@]}" workloads/deadline/main.cpp -o "$out/iris-deadline-workload"
         qcc -Vgcc_ntox86_64 tests/smoke/trace.c -ltraceparser -o "$out/iris-trace-smoke"
         q++ "${cpp_flags[@]}" workloads/baseline/pipe.cpp -o "$out/iris-pipe-baseline"
     fi
     local name binary description
-    for name in iris irisctl iris-recorder iris-analyzerd iris-trace-parser iris-platform iris-sqlite-smoke iris-terminal-smoke iris-ipc-smoke iris-trace-smoke iris-pipe-baseline; do
+    for name in iris irisctl iris-recorder iris-analyzerd iris-trace-parser iris-platform iris-sqlite-smoke iris-terminal-smoke iris-ipc-smoke iris-trace-smoke iris-pipe-baseline iris-deadline-workload; do
         binary="$out/$name"
         if command -v file >/dev/null; then
             description=$(file -b "$binary")

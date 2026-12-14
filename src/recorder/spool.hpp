@@ -12,6 +12,7 @@ struct Capture {
     std::uintmax_t limit;
     std::int64_t armed_ns{};
     std::int64_t triggered_ns{};
+    std::int64_t trigger_unix_seconds{};
     std::int64_t stopped_ns{};
     std::int64_t previous_stop_ns{};
     unsigned pre_target{};

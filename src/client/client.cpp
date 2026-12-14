@@ -22,6 +22,7 @@ std::string payload(const Request &r) {
     text("incident", r.incident); text("after_id", r.after_id); text("type", r.type);
     number("from", r.from); number("to", r.to); number("after_ts", r.after_ts);
     number("after_seq", r.after_seq); number("pid", r.pid); number("tid", r.tid); number("cpu", r.cpu);
+    number("record_index", r.record_index);
     return out + '}';
 }
 } // namespace
@@ -60,6 +61,11 @@ std::string Client::query(uint16_t opcode, const Request &request) {
     auto body = opcode == ipc::get_health ? "{}" : payload(request);
     if (impl->queries) return impl->queries->run(opcode, body);
     return ipc::fetch(opcode, body);
+}
+
+std::string Client::report(const std::string &incident, bool markdown) {
+    if (!impl->queries) throw ipc::Error(EINVAL, "report requires --db FILE or --offline DIR");
+    return impl->queries->report(incident, markdown);
 }
 
 bool import_bundle(const fs::path &database, const fs::path &bundle) {

@@ -24,13 +24,17 @@ printf 'iris/recorder.json=%s/config/recorder.json\n' "$repo" >> "$snippet"
 printf 'iris/platform-smoke.kev=%s/tests/fixtures/qnx-x86_64/platform-smoke.kev\n' "$repo" >> "$snippet"
 if [[ ${IRIS_LAB_AUTOSTART:-0} == 1 ]]; then
     printf 'iris/guest-session.sh=%s/lab/qnx/guest-session.sh\n' "$repo" >> "$snippet"
+    printf 'iris/incident-Demo01/manifest.json=%s/lab/qnx/demo-incident.json\n' "$repo" >> "$snippet"
+    printf 'iris/incident-Demo01/trace.kev=%s/tests/fixtures/qnx-x86_64/platform-smoke.kev\n' "$repo" >> "$snippet"
+    printf 'iris/incident-Demo02/manifest.json=%s/lab/qnx/demo-deadline.json\n' "$repo" >> "$snippet"
+    printf 'iris/incident-Demo02/trace.kev=%s/tests/fixtures/qnx-x86_64/demo-deadline.kev\n' "$repo" >> "$snippet"
 fi
 if [[ -n ${IRIS_BENCHMARK_DB:-} ]]; then
     [[ -f $IRIS_BENCHMARK_DB ]] || { echo "Missing benchmark database: $IRIS_BENCHMARK_DB"; exit 1; }
     printf 'iris/benchmark.sqlite=%s\n' "$IRIS_BENCHMARK_DB" >> "$snippet"
 fi
 queue=()
-for target in iris irisctl iris-recorder iris-analyzerd iris-trace-parser iris-analysis-test iris-platform iris-sqlite-smoke iris-terminal-smoke iris-ipc-smoke iris-trace-smoke iris-pipe-baseline; do
+for target in iris irisctl iris-recorder iris-analyzerd iris-trace-parser iris-analysis-test iris-platform iris-sqlite-smoke iris-terminal-smoke iris-ipc-smoke iris-trace-smoke iris-pipe-baseline iris-deadline-workload; do
     binary="$probe_dir/$target"
     [[ -x $binary ]] || { echo "Missing probe: $binary"; exit 1; }
     queue+=("$binary")
