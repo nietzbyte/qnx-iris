@@ -2,7 +2,7 @@
 
 **Update 2 Desember 2026.** Gerbang MVP lulus. Deteksi deadline berbasis marker, RCA offline, dan ekspor laporan deterministik telah diuji pada host dan guest QNX. Scenario replay masih terbuka.
 
-**Hackathon handoff, December 11, 2026.** The [English judge quickstart](runbooks/judge-quickstart.md) was exercised from the working tree in a licensed Linux x86_64 SDP environment. The documented manual build produced a fresh guest image with SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-5FgR4k`). The launcher and IPC recovery tests passed against that image; the deadline-marker and offline-report test passed on the separately prepared, equivalent verified lab image. Local logs: `build/qnx-validation/judge-{build,launcher,tui-ipc,deadlines}.log`. Publication of the complete judged revision and a public demo video are still open; see the [submission checklist](HACKATHON.md#before-submitting).
+**Hackathon validation, December 11, 2026.** The [English judge quickstart](runbooks/judge-quickstart.md) was exercised from the working tree in a licensed Linux x86_64 SDP environment. The documented manual build produced a fresh guest image with SDP 8.0/GCC 12.2.0 (`build/qnx-validation/build-5FgR4k`). The launcher and IPC recovery tests passed against that image; the deadline-marker and offline-report test passed on the separately prepared, equivalent verified lab image. Local logs: `build/qnx-validation/judge-{build,launcher,tui-ipc,deadlines}.log`.
 
 | Bukti yang tersedia | Yang dapat disimpulkan |
 |---|---|

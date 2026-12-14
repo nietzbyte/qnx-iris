@@ -28,8 +28,7 @@ Follow the [English build and testing guide](docs/runbooks/judge-quickstart.md) 
 The QNX lab tests exercise capture, import, report generation, evidence navigation, daemon recovery, and verified SQLite backup/restore. **IRIS is a lab-validated MVP, not a production or safety-certified recorder.** QEMU results do not establish worst-case latency or power-loss resilience on real hardware. Some native IPC edges cannot be correlated, and event offsets are not aligned to the recorder's wall clock. The rules and reports work offline without an LLM.
 
 - [Judge quickstart and expected results](docs/runbooks/judge-quickstart.md)
-- [Devpost draft, video outline, and submission checklist](docs/HACKATHON.md)
-- [Validation history](docs/CONTEXT.md) and [production checklist](docs/TASKS.md)
-- [Architecture notes](docs/ARCHITECTURE.md), [data contracts](contracts/), and [operator runbooks](docs/runbooks/)
+- [Architecture and QNX integration](docs/ARCHITECTURE.md)
+- [Validation results and limitations](docs/CONTEXT.md)
 
 IRIS source is licensed under [Apache-2.0](LICENSE). The QNX SDP, target libraries and guest images are obtained or built separately under applicable QNX terms; do not publish those files or license credentials with the submission.
